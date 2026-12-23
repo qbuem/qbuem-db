@@ -16,7 +16,7 @@
 #include <string>
 #include <string_view>
 
-namespace qbuem_routine::db_detail {
+namespace qbuem::db {
 
 /// Rewrite `$1`, `$2`, … (outside string literals) to `?`.  Bytes inside a
 /// single-quoted literal — including a literal `$N` — are passed through
@@ -70,4 +70,10 @@ namespace qbuem_routine::db_detail {
     return true;
 }
 
+} // namespace qbuem::db
+
+/// The namespace of versions before 3.
+namespace qbuem_routine::db_detail {
+using qbuem::db::convert_placeholders;
+using qbuem::db::is_safe_ident;
 } // namespace qbuem_routine::db_detail

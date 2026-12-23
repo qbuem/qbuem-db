@@ -32,14 +32,7 @@
 #include <system_error>
 #include <utility>
 
-namespace qbuem_routine::db {
-
-using qbuem::Task;
-using qbuem::Result;
-using qbuem::unexpected;
-using qbuem::db::IConnection;
-using qbuem::db::ITransaction;
-using qbuem::db::IsolationLevel;
+namespace qbuem::db {
 
 /**
  * Run `fn(ITransaction&)` inside a transaction: BEGIN → fn → COMMIT on success,
@@ -87,4 +80,4 @@ Task<Result<void>> with_transaction(IConnection& conn, Fn fn,
     co_return unexpected(last); // retries exhausted
 }
 
-} // namespace qbuem_routine::db
+} // namespace qbuem::db
