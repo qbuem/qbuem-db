@@ -181,7 +181,10 @@ struct Session {
       : conn(c), timeout(timeout_ms == 0 ? 0 : timeout_ms + kGraceMs), statements(statement_cache) {}
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
-  ~Session() { PQfinish(conn); }
+  ~Session() {
+    leave_thread();
+    PQfinish(conn);
+  }
 
   PGconn *conn;
   uint32_t timeout;
@@ -198,6 +201,11 @@ struct Session {
   Params params;
   std::string error;
 
+  /// Another one may be the next to use it, or to close it.
+  void leave_thread() noexcept {
+    if (Reactor *r = Reactor::current(); r != nullptr && (read_ticket != 0 || write_ticket != 0)) r->forget(PQsocket(conn));
+    read_ticket = write_ticket = 0;
+  }
   [[nodiscard]] bool in_transaction() const noexcept {
     const auto s = PQtransactionStatus(conn);
     return s == PQTRANS_INTRANS || s == PQTRANS_INERROR;
@@ -834,6 +842,9 @@ public:
       if (needs_tidying(*s) && co_await tidy(*s)) co_return false;
       co_return (co_await command(*s, "", DbError::ConnectionLost)).has_value();
     }(s_);
+  }
+  void rest() noexcept override {
+    if (s_) s_->leave_thread();
   }
   [[nodiscard]] std::string_view error_message() const noexcept override { return s_ ? std::string_view(s_->error) : std::string_view{}; }
 

@@ -129,7 +129,9 @@ TEST_F(PostgreSql, ErrorsHaveACodeAndAText) {
       for (const auto &[sql, expected] : cases) {
         auto r = co_await c.query(sql);
         EXPECT_FALSE(r) << sql;
-        if (!r) EXPECT_EQ(r.error(), expected) << sql << ": " << r.error().message();
+        if (!r) {
+          EXPECT_EQ(r.error(), expected) << sql << ": " << r.error().message();
+        }
         EXPECT_FALSE(c.error_message().empty());
         EXPECT_EQ(c.state(), ConnectionState::Idle);
       }
@@ -287,7 +289,9 @@ TEST_F(PostgreSql, AnAbandonedTransactionDoesNotCostTheConnection) {
       const std::string pid = co_await all(**c, "SELECT pg_backend_pid()");
       if (first.empty()) first = pid;
       EXPECT_EQ(pid, first);
-      if (i == 0) EXPECT_EQ(co_await all(**c, "CREATE TEMP TABLE t(a int)"), "");
+      if (i == 0) {
+        EXPECT_EQ(co_await all(**c, "CREATE TEMP TABLE t(a int)"), "");
+      }
       EXPECT_EQ(co_await all(**c, "SELECT count(*) FROM t"), "i0");
       EXPECT_EQ((*c)->state(), ConnectionState::Idle);
       auto tx = co_await (*c)->begin();
@@ -297,14 +301,14 @@ TEST_F(PostgreSql, AnAbandonedTransactionDoesNotCostTheConnection) {
 }
 
 TEST_F(PostgreSql, ConflictsAreRetried) {
-  with_pool({.min_size = 2, .max_size = 8}, [](IConnectionPool &pool) -> Task<void> {
+  with_pool({.min_size = 2, .max_size = 8}, [this](IConnectionPool &pool) -> Task<void> {
     auto c = co_await pool.acquire();
     EXPECT_EQ(co_await all(**c, "DROP TABLE IF EXISTS qdb_counter"), "");
     EXPECT_EQ(co_await all(**c, "CREATE TABLE qdb_counter AS SELECT 0 AS n"), "");
     constexpr int kWorkers = 6;
     std::atomic<int> left{kWorkers};
     for (int w = 0; w < kWorkers; ++w)
-      Reactor::current()->post([&pool, &left] {
+      loop.dispatcher.spawn([](IConnectionPool &pl, std::atomic<int> &lf) -> Task<void> {
         static const auto work = [](IConnectionPool &p, std::atomic<int> &l) -> Task<void> {
           auto mine = co_await p.acquire();
           EXPECT_TRUE(mine);
@@ -318,10 +322,8 @@ TEST_F(PostgreSql, ConflictsAreRetried) {
           }
           --l;
         };
-        auto t = work(pool, left);
-        t.start();
-        t.detach();
-      });
+        co_await work(pl, lf);
+      }(pool, left));
     while (left > 0) co_await sleep(5);
     EXPECT_EQ(co_await all(**c, "SELECT n FROM qdb_counter"), "i" + std::to_string(kWorkers * 20));
     EXPECT_EQ(co_await all(**c, "DROP TABLE qdb_counter"), "");
@@ -401,7 +403,9 @@ TEST_F(PostgreSql, GivingUpAQuery) {
         co_await sleep(1 + i);
       }
       EXPECT_EQ((*c)->state(), ConnectionState::Active);
-      if (i % 2 == 0) EXPECT_EQ(co_await all(**c, "SELECT 'mine'"), "'mine'");
+      if (i % 2 == 0) {
+        EXPECT_EQ(co_await all(**c, "SELECT 'mine'"), "'mine'");
+      }
     }
   });
 }
