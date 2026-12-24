@@ -302,6 +302,108 @@ TEST_P(Orm, TransactionsAreTriedAgain) {
   }, 120s);
 }
 
+/// The server hears of a transaction together with its first statement, whatever that is.
+TEST_P(Orm, FirstStatements) {
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open();
+    auto conn = co_await pool->acquire();
+    IConnection &c = **conn;
+    EXPECT_TRUE(co_await c.query("DROP TABLE IF EXISTS firsts"));
+    EXPECT_TRUE(co_await c.query("CREATE TABLE firsts(n INT PRIMARY KEY)"));
+    std::string many = "INSERT INTO firsts VALUES (1)";
+    for (int i = 2; i <= 5000; ++i) many += ",(" + std::to_string(i) + ")";
+    EXPECT_TRUE(co_await c.query(many));
+    const std::string count = "SELECT count(*) FROM firsts";
+    for (int round = 0; round < 3; ++round) { // the third time everything is prepared
+      const Value one[] = {-1};
+      const Value there[] = {7};
+      { // none
+        auto tx = co_await c.begin();
+        EXPECT_TRUE(tx);
+        EXPECT_EQ(c.state(), ConnectionState::Transaction);
+        EXPECT_TRUE(co_await (*tx)->commit());
+        EXPECT_EQ(c.state(), ConnectionState::Idle);
+        tx = co_await c.begin();
+        EXPECT_TRUE(co_await (*tx)->rollback());
+        tx = co_await c.begin();
+      }
+      EXPECT_EQ(c.state(), ConnectionState::Idle);
+      { // a change, and nobody ends it
+        auto tx = co_await c.begin(IsolationLevel::Serializable);
+        EXPECT_EQ((co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", one)).value_or(0), 1U);
+      }
+      EXPECT_EQ(co_await all(c, count), "i5000");
+      { // rows, all of them and only one
+        auto tx = co_await c.begin(IsolationLevel::RepeatableRead);
+        {
+          auto r = co_await c.query("SELECT n FROM firsts ORDER BY n");
+          int n = 0;
+          while (r && co_await (*r)->next()) ++n;
+          EXPECT_EQ(n, 5000);
+        }
+        EXPECT_EQ((co_await (*tx)->execute("DELETE FROM firsts WHERE n = $1", there)).value_or(0), 1U);
+        EXPECT_TRUE(co_await (*tx)->rollback());
+        tx = co_await c.begin();
+        {
+          auto r = co_await c.query("SELECT n FROM firsts ORDER BY n");
+          EXPECT_TRUE(r && co_await (*r)->next());
+        }
+        EXPECT_EQ((co_await (*tx)->execute("DELETE FROM firsts WHERE n = $1", there)).value_or(0), 1U);
+        EXPECT_TRUE(co_await (*tx)->rollback());
+      }
+      EXPECT_EQ(co_await all(c, count), "i5000");
+      { // one that fails, and the next one is still not on its own
+        auto tx = co_await c.begin();
+        EXPECT_EQ((co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", there)).error(), DbError::UniqueViolation);
+        (void)co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", one);
+        EXPECT_TRUE(co_await (*tx)->rollback());
+        tx = co_await c.begin();
+        EXPECT_EQ((co_await (*tx)->execute("NONSENSE")).error(), DbError::QueryFailed);
+        (void)co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", one);
+        EXPECT_TRUE(co_await (*tx)->rollback());
+      }
+      EXPECT_EQ(co_await all(c, count), "i5000");
+      { // a savepoint
+        auto tx = co_await c.begin();
+        EXPECT_TRUE(co_await (*tx)->savepoint("a"));
+        EXPECT_TRUE(co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", one));
+        EXPECT_TRUE(co_await (*tx)->rollback_to("a"));
+        EXPECT_TRUE(co_await (*tx)->execute("INSERT INTO firsts VALUES (-2)"));
+        EXPECT_TRUE(co_await (*tx)->rollback());
+      }
+      { // a statement that is prepared for it, and one that is dropped while it runs
+        auto tx = co_await c.begin();
+        {
+          auto st = co_await c.prepare("INSERT INTO firsts VALUES ($1) /* " + std::to_string(round) + " */");
+          EXPECT_TRUE(st && co_await (*st)->execute_dml(one));
+        }
+        EXPECT_TRUE(co_await (*tx)->rollback());
+        tx = co_await c.begin();
+        {
+          auto q = (*tx)->execute("INSERT INTO firsts VALUES ($1)", one);
+          q.start();
+        }
+      }
+      EXPECT_EQ(co_await all(c, count), "i5000");
+      { // the rows are still open when the transaction begins
+        auto r = co_await c.query("SELECT n FROM firsts WHERE n < 600 ORDER BY n");
+        EXPECT_TRUE(r && co_await (*r)->next());
+        auto tx = co_await c.begin();
+        EXPECT_TRUE(tx);
+        if (tx) {
+          EXPECT_TRUE(co_await (*tx)->execute("INSERT INTO firsts VALUES ($1)", one));
+          EXPECT_TRUE(co_await (*tx)->rollback());
+        }
+        int n = 1;
+        while (co_await (*r)->next()) ++n;
+        EXPECT_EQ(n, 599);
+      }
+      EXPECT_EQ(co_await all(c, count), "i5000");
+    }
+    EXPECT_TRUE(co_await c.query("DROP TABLE firsts"));
+  });
+}
+
 // ─── Migrations ──────────────────────────────────────────────────────────────
 
 TEST(Migration, SplitSql) {

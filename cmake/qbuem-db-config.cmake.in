@@ -1,0 +1,27 @@
+@PACKAGE_INIT@
+
+# find_package(qbuem-db REQUIRED COMPONENTS postgresql_driver orm)  and link to qbuem-db::postgresql_driver
+#
+# Every component is the target of the same name: orm, migration, postgresql_driver, mysql_driver,
+# sqlite3_driver, redis_client.
+
+include(CMakeFindDependencyMacro)
+find_dependency(qbuem-stack 3)
+# A static library needs what it is made of from whoever links it.
+if(NOT @BUILD_SHARED_LIBS@)
+    if(@QBUEM_DB_POSTGRESQL@)
+        find_dependency(PostgreSQL 14)
+    endif()
+    if(@QBUEM_DB_SQLITE@)
+        find_dependency(SQLite3 3.37)
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/qbuem-db-targets.cmake")
+
+foreach(_component IN LISTS qbuem-db_FIND_COMPONENTS)
+    if(TARGET qbuem-db::${_component})
+        set(qbuem-db_${_component}_FOUND TRUE)
+    endif()
+endforeach()
+check_required_components(qbuem-db)

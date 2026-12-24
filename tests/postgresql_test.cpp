@@ -507,6 +507,35 @@ TEST_F(PostgreSql, ConnectionsThatCannotBe) {
 }
 
 // A connection that is idle goes from thread to thread.
+TEST_F(PostgreSql, Tls) {
+  const char *ca = std::getenv("QBUEM_TEST_CA");
+  ASSERT_NE(ca, nullptr);
+  const std::string verified = std::string("?sslmode=verify-full&sslrootcert=") + ca;
+  with([](IConnection &c) -> Task<void> {
+    EXPECT_EQ(co_await all(c, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"), "true");
+    const std::string large(5'000'000, 'z');
+    const Value p[] = {large};
+    for (int i = 0; i < 3; ++i) {
+      auto s = co_await c.query("SELECT $1::text", p);
+      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == large);
+    }
+    int n = 0;
+    auto r = co_await c.query("SELECT generate_series(1,50000)");
+    while (r && co_await (*r)->next()) ++n;
+    EXPECT_EQ(n, 50000);
+    // Rows that nobody reads may be in the memory of OpenSSL, where the reactor does not see them.
+    for (int i = 0; i < 20; ++i) {
+      auto some = co_await c.query("SELECT generate_series(1,500)");
+      EXPECT_NE(co_await (*some)->next(), nullptr);
+      EXPECT_EQ(co_await all(c, "SELECT 1"), "i1");
+    }
+  }, verified);
+  loop.run([&]() -> Task<void> { // the certificate is not from one of the authorities of this system
+    EXPECT_FALSE(co_await driver->pool(dsn + "?sslmode=verify-full&sslrootcert=/dev/null", {.min_size = 1}));
+  });
+}
+
 TEST_F(PostgreSql, ManyThreads) {
   Loop many(4);
   std::unique_ptr<IConnectionPool> pool;

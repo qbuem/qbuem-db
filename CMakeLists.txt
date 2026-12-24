@@ -124,6 +124,26 @@ if(QBUEM_DB_REDIS)
     qbuem_db_use_tls(redis_client)
 endif()
 
+# ── Installation ─────────────────────────────────────────────────────────────
+if(QBUEM_DB_INSTALL)
+    set(_package ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-db)
+    install(TARGETS ${QBUEM_DB_MODULES} EXPORT qbuem-db-targets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-db)
+    install(EXPORT qbuem-db-targets NAMESPACE qbuem-db:: DESTINATION ${_package})
+    configure_package_config_file(cmake/qbuem-db-config.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-db-config.cmake INSTALL_DESTINATION ${_package})
+    write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/qbuem-db-config-version.cmake
+        VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-db-config.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-db-config-version.cmake
+        DESTINATION ${_package})
+endif()
+
 # ── Tests and benchmarks ─────────────────────────────────────────────────────
 if(QBUEM_DB_BUILD_TESTS)
     enable_testing()
@@ -134,6 +154,6 @@ if(QBUEM_DB_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
     add_subdirectory(tests)
 endif()
-if(QBUEM_DB_BUILD_BENCH AND EXISTS ${PROJECT_SOURCE_DIR}/bench/CMakeLists.txt)
+if(QBUEM_DB_BUILD_BENCH)
     add_subdirectory(bench)
 endif()

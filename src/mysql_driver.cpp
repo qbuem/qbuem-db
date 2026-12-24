@@ -104,6 +104,7 @@ struct Session {
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
   ~Session() {
+    owes_begin = false;
     if (!is_lost && !is_running && answer.is_over()) command('\x01'); // or the server counts it as an accident
     writing.reset();
     leave_thread();
@@ -119,6 +120,8 @@ struct Session {
   std::string out;
   size_t sent = 0;
   size_t at = 0; ///< Where the command begins in `out`, after others that have no answer.
+  bool is_beginning = false; ///< The answer that comes first is the one to START TRANSACTION.
+  bool is_prepare = false;   ///< And then the one to a prepare.
   uint8_t parts = 1; ///< Packets that the command consists of. The answer goes on counting.
   mysql::Answer answer;
   std::error_code broken;  ///< Of the socket.
@@ -128,6 +131,7 @@ struct Session {
   bool is_maria = false;
   // A transaction that `begin()` has made and nobody has ended.
   bool in_ours = false;
+  bool owes_begin = false; ///< The server does not know of it yet. The next command tells it.
   bool is_doubtful = false;   ///< A statement has failed: is the transaction still there?
   bool is_undone = false;     ///< It is not.
   bool was_committed = false; ///< By a statement like CREATE. Another one has to begin.
@@ -200,6 +204,12 @@ struct Session {
       (void)mysql::end_packet(out, head);
     }
     closing.clear();
+    is_beginning = std::exchange(owes_begin, false);
+    if (is_beginning) {
+      const size_t head = mysql::begin_packet(out);
+      out += "\x03START TRANSACTION";
+      (void)mysql::end_packet(out, head);
+    }
     at = mysql::begin_packet(out);
   }
   void end(bool prepare = false) {
@@ -210,7 +220,12 @@ struct Session {
     sent = 0;
     is_rolling_back = false;
     answer.code = 0;
-    answer.expect(parts, prepare);
+    if (is_beginning) {
+      is_prepare = prepare;
+      answer.expect(1, false);
+    } else {
+      answer.expect(parts, prepare);
+    }
     (void)flush();
   }
   void command(char what, std::string_view text = {}) {
@@ -349,7 +364,17 @@ auto more(Session &s, size_t beyond = 0) { return Until(Exchange(s, beyond), det
 
 /// `Answer::next()`, and `Garbage` also if the connection has ended.
 Got take(Session &s) {
-  const Got g = s.answer.next();
+  Got g = s.answer.next();
+  if (s.is_beginning && g != Got::Nothing) {
+    s.is_beginning = false;
+    if (g != Got::Ok || !s.answer.is_over()) { // what follows would not be in a transaction
+      if (g == Got::Error) s.lose(s.answer.text);
+      else (void)s.lost();
+      return Got::Garbage;
+    }
+    s.answer.expect(s.parts, s.is_prepare);
+    g = s.answer.next();
+  }
   if (g == Got::Nothing && s.broken) {
     (void)s.lost();
     return Got::Garbage;
@@ -415,7 +440,7 @@ Task<std::error_code> tidy(Session &s, bool ends_ours = false) {
   if (s.is_unanswered())
     if (const auto e = co_await skip(s)) co_return e;
   if (std::exchange(s.owes_rollback, false)) {
-    s.in_ours = s.is_doubtful = s.is_undone = s.was_committed = false;
+    s.in_ours = s.is_doubtful = s.is_undone = s.was_committed = s.owes_begin = false;
     s.command('\x03', "ROLLBACK");
     if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
   }
@@ -437,8 +462,7 @@ Task<std::error_code> tidy(Session &s, bool ends_ours = false) {
     co_return DbError::TransactionFailed;
   }
   if (s.was_committed && !ends_ours) {
-    s.command('\x03', "START TRANSACTION");
-    if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
+    s.owes_begin = true;
     s.was_committed = false;
   }
   co_return std::error_code{};
@@ -863,8 +887,10 @@ public:
       s_->owes_rollback = true;
       return;
     }
-    // Send it, and leave the few bytes of the answer to whoever is next.
+    const bool has_begun = !s_->owes_begin;
     forget();
+    if (!has_begun) return;
+    // Send it, and leave the few bytes of the answer to whoever is next.
     s_->command('\x03', "ROLLBACK");
     s_->is_rolling_back = s_->sent == s_->out.size();
   }
@@ -880,7 +906,7 @@ public:
 
 private:
   void forget() const noexcept {
-    s_->in_ours = s_->is_doubtful = s_->is_undone = s_->was_committed = false;
+    s_->in_ours = s_->is_doubtful = s_->is_undone = s_->was_committed = s_->owes_begin = false;
     s_->answer.status &= static_cast<uint16_t>(~mysql::kInTransaction); // if no command follows
   }
 
@@ -891,14 +917,14 @@ private:
     if (needs_tidying(*s))
       if (const auto e = co_await tidy(*s, true)) co_return std::unexpected(e);
     const bool undone = s->is_undone;
-    const bool committed = s->was_committed;
+    const bool has_none = s->was_committed || s->owes_begin;
     self->is_over_ = true;
     self->forget();
     if (undone && commits) {
       s->error = "the transaction was undone by an error before";
       co_return std::unexpected(make_error_code(DbError::TransactionFailed));
     }
-    if (undone || committed) co_return Result<void>{}; // the server has none
+    if (undone || has_none) co_return Result<void>{}; // the server knows of none
     s->command('\x03', commits ? "COMMIT" : "ROLLBACK");
     if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
     co_return Result<void>{};
@@ -952,6 +978,11 @@ public:
     if (!s_) return R(std::unexpected(make_error_code(DbError::ConnectionLost)));
     if (const auto e = usable(*s_)) return R(std::unexpected(e));
     if (level > IsolationLevel::Serializable) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    // The server hears of it together with the first statement.
+    if (!needs_tidying(*s_) && !s_->in_transaction() && s_->level == level) {
+      s_->in_ours = s_->owes_begin = true;
+      return R(std::make_unique<MyTransaction>(s_));
+    }
     return [](SessionPtr s, IsolationLevel l) -> Task<R> {
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
@@ -966,9 +997,7 @@ public:
         if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
         s->level = l;
       }
-      s->command('\x03', "START TRANSACTION");
-      if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
-      s->in_ours = true;
+      s->in_ours = s->owes_begin = true;
       co_return std::make_unique<MyTransaction>(s);
     }(s_, level);
   }

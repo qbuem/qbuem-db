@@ -38,11 +38,12 @@ start)
   # A CA, and a certificate for localhost.
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=test ca" -keyout "$DIR/ca.key" -out "$DIR/ca.pem" 2>/dev/null
   openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$DIR/key.pem" -out "$DIR/csr.pem" 2>/dev/null
-  printf 'subjectAltName=DNS:localhost,DNS:%s,DNS:%s,IP:127.0.0.1\n' "${PREFIX}redis-tls" "${PREFIX}mysql" > "$DIR/ext"
+  printf 'subjectAltName=DNS:localhost,DNS:%s,DNS:%s,DNS:%s,IP:127.0.0.1\n' "${PREFIX}redis-tls" "${PREFIX}mysql" "${PREFIX}pg" > "$DIR/ext"
   openssl x509 -req -in "$DIR/csr.pem" -CA "$DIR/ca.pem" -CAkey "$DIR/ca.key" -CAcreateserial -days 30 -extfile "$DIR/ext" -out "$DIR/cert.pem" 2>/dev/null
   chmod 644 "$DIR"/*.pem # the servers are other users; it is a key for tests
 
-  run pg 55432 5432 -e POSTGRES_PASSWORD=test -e POSTGRES_DB=testdb postgres:17
+  run pg 55432 5432 -e POSTGRES_PASSWORD=test -e POSTGRES_DB=testdb -v "$DIR:/tls:ro" --entrypoint bash postgres:17 -c \
+    'install -o postgres -m 600 /tls/key.pem /key.pem && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/cert.pem -c ssl_key_file=/key.pem'
   my=(-e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=testdb -v "$DIR:/tls:ro")
   run mysql 53306 3306 "${my[@]}" mysql:8.4 --mysql-native-password=ON --innodb-flush-log-at-trx-commit=2 \
     --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem --ssl-ca=/tls/ca.pem

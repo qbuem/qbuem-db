@@ -17,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <netdb.h>
+#include <optional>
 #include <string>
 #include <sys/socket.h>
 #include <utility>
@@ -173,6 +174,10 @@ struct Session {
   bool is_unanswered = false; ///< Nobody waits for the rest of an answer. It has to be read before anything else.
   bool is_rolling_back = false; ///< That answer is the one to the ROLLBACK of a transaction nobody ended.
   bool owes_rollback = false;
+  const char *owes_begin = nullptr; ///< The server does not know of the transaction yet. The next statement goes with this.
+  /// Where the answer to those two is: libpq has them as a pipeline.
+  enum class Pipe : uint8_t { None, Begin, Statement, Sync } pipe = Pipe::None;
+  bool wants_rows = false; ///< Of the statement in the pipeline: in parts.
   bool is_flushing = false;
   bool is_lost = false;
   Rows *open = nullptr; ///< Whoever is still to get the rest of the answer.
@@ -186,9 +191,11 @@ struct Session {
     read_ticket = write_ticket = 0;
   }
   [[nodiscard]] bool in_transaction() const noexcept {
+    if (owes_begin != nullptr) return true;
     const auto s = PQtransactionStatus(conn);
     return s == PQTRANS_INTRANS || s == PQTRANS_INERROR;
   }
+  [[nodiscard]] bool in_transaction_or_busy() const noexcept { return owes_begin != nullptr || PQtransactionStatus(conn) != PQTRANS_IDLE; }
   [[nodiscard]] ConnectionState state() const noexcept {
     if (is_lost || PQstatus(conn) != CONNECTION_OK) return ConnectionState::Closed;
     if (is_unanswered && is_rolling_back) return ConnectionState::Idle; // the next one reads a few bytes first
@@ -230,12 +237,47 @@ struct Session {
   }
   /// Read what has arrived of an answer nobody wants. True if that was all of it.
   bool skip_answer() {
-    while (PQisBusy(conn) == 0) {
-      const Res r(PQgetResult(conn));
-      if (r == nullptr) return true;
-      if (is_copy(r.get())) return false;
+    while (const auto r = take()) {
+      if (*r == nullptr) return true;
+      if (is_copy(r->get())) return false;
     }
     return false;
+  }
+  void in_parts() noexcept {
+#ifdef LIBPQ_HAS_CHUNK_MODE
+    (void)PQsetChunkedRowsMode(conn, kRowsAtOnce);
+#else
+    (void)PQsetSingleRowMode(conn);
+#endif
+  }
+  /// The next result, null at the end of the answer, or nothing if it has not come yet.
+  std::optional<Res> take() {
+    while (PQisBusy(conn) == 0) {
+      Res r(PQgetResult(conn));
+      if (pipe == Pipe::None || PQstatus(conn) != CONNECTION_OK) return r;
+      switch (pipe) {
+      case Pipe::None: break;
+      case Pipe::Begin:
+        if (r == nullptr) {
+          pipe = Pipe::Statement;
+          if (wants_rows) in_parts();
+        } else if (PQresultStatus(r.get()) != PGRES_COMMAND_OK) { // what follows would not be in a transaction
+          lose(PQresultErrorMessage(r.get()));
+          return r;
+        }
+        break;
+      case Pipe::Statement:
+        if (r != nullptr) return r;
+        pipe = Pipe::Sync;
+        break;
+      case Pipe::Sync:
+        if (PQresultStatus(r.get()) != PGRES_PIPELINE_SYNC) break;
+        pipe = Pipe::None;
+        if (PQexitPipelineMode(conn) == 0) lose(PQerrorMessage(conn));
+        return Res();
+      }
+    }
+    return std::nullopt;
   }
   static bool is_copy(const PGresult *r) noexcept {
     const auto s = PQresultStatus(r);
@@ -354,7 +396,7 @@ Task<std::error_code> tidy(Session &s) {
     if (const auto e = co_await skip(s)) co_return e;
     running.is_over = true;
   }
-  if (std::exchange(s.owes_rollback, false) && s.in_transaction())
+  if (std::exchange(s.owes_rollback, false) && std::exchange(s.owes_begin, nullptr) == nullptr && s.in_transaction())
     if (auto r = co_await command(s, "ROLLBACK", DbError::TransactionFailed); !r) co_return r.error();
   if (s.statements.unused.size() >= kCloseAtOnce && !s.in_transaction()) {
     std::string sql;
@@ -466,8 +508,8 @@ public:
 
   /// Take what has arrived. True if there are rows in the stash now, or no more to come.
   bool pull() {
-    while (PQisBusy(s_->conn) == 0) {
-      Res r(PQgetResult(s_->conn));
+    while (auto next = s_->take()) {
+      Res r = std::move(*next);
       if (r == nullptr) {
         s_->is_unanswered = false;
         end();
@@ -586,16 +628,17 @@ using RowsOrCount = std::pair<std::unique_ptr<IResultSet>, uint64_t>;
 /// Send a statement with the parameters that the session holds.
 bool send(Session &s, const Prepared *p, const char *sql, Want want) {
   const Params &a = s.params;
-  const int ok = p != nullptr && p->is_ready
+  const char *begin = std::exchange(s.owes_begin, nullptr);
+  if (begin != nullptr) {
+    if (PQenterPipelineMode(s.conn) == 0 || PQsendQueryParams(s.conn, begin, 0, nullptr, nullptr, nullptr, nullptr, 0) == 0) return false;
+    s.pipe = Session::Pipe::Begin;
+    s.wants_rows = want == Want::Rows;
+  }
+  int ok = p != nullptr && p->is_ready
                      ? PQsendQueryPrepared(s.conn, p->name.c_str(), a.size(), a.values.data(), a.lengths.data(), a.formats.data(), 0)
                      : PQsendQueryParams(s.conn, sql, a.size(), nullptr, a.values.data(), a.lengths.data(), a.formats.data(), 0);
-  if (ok != 0 && want == Want::Rows) {
-#ifdef LIBPQ_HAS_CHUNK_MODE
-    (void)PQsetChunkedRowsMode(s.conn, kRowsAtOnce);
-#else
-    (void)PQsetSingleRowMode(s.conn);
-#endif
-  }
+  if (ok != 0 && begin != nullptr) ok = PQpipelineSync(s.conn);
+  else if (ok != 0 && want == Want::Rows) s.in_parts();
   return s.sent(ok);
 }
 
@@ -619,8 +662,11 @@ Task<std::error_code> prepare_now(Session &s, Prepared &p, DbError otherwise) {
 Task<Result<RowsOrCount>> receive(SessionPtr s, std::shared_ptr<Prepared> p, Want want) {
   for (bool again = false;; again = true) {
     Running running(*s);
-    if (const auto e = co_await answer(*s, true)) co_return std::unexpected(s->lost(e));
-    Res r(PQgetResult(s->conn));
+    std::optional<Res> first;
+    for (bool is_first = true; !(first = s->take()); is_first = false)
+      if (const auto e = co_await answer(*s, is_first)) co_return std::unexpected(s->lost(e));
+    if (s->is_lost) co_return std::unexpected(make_error_code(DbError::ConnectionLost));
+    Res r = std::move(*first);
     const auto status = PQresultStatus(r.get());
     if (status == PGRES_SINGLE_TUPLE
 #ifdef LIBPQ_HAS_CHUNK_MODE
@@ -663,12 +709,23 @@ Task<Result<RowsOrCount>> receive(SessionPtr s, std::shared_ptr<Prepared> p, Wan
   }
 }
 
+/// Before what must fail together with the transaction.
+Task<std::error_code> begin_now(Session &s) {
+  if (s.owes_begin == nullptr) co_return std::error_code{};
+  const auto r = co_await command(s, std::exchange(s.owes_begin, nullptr), DbError::TransactionFailed);
+  if (r) co_return std::error_code{};
+  if (!s.is_lost) s.lose({}); // what follows would not be in a transaction
+  co_return r.error();
+}
+
 /// A statement that something has to be done for first. Its parameters are in the session.
 Task<Result<RowsOrCount>> run_later(SessionPtr s, std::shared_ptr<Prepared> p, std::string sql, bool prepare, Want want) {
   if (needs_tidying(*s))
     if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
-  if (prepare && !p->is_ready)
+  if (prepare && !p->is_ready) {
+    if (const auto e = co_await begin_now(*s)) co_return std::unexpected(e);
     if (const auto e = co_await prepare_now(*s, *p, DbError::QueryFailed)) co_return std::unexpected(e);
+  }
   if (!send(*s, p.get(), p != nullptr ? p->sql.c_str() : sql.c_str(), want)) co_return std::unexpected(s->lost());
   co_return co_await receive(s, p, want);
 }
@@ -732,11 +789,12 @@ public:
   PgTransaction(const PgTransaction &) = delete;
   PgTransaction &operator=(const PgTransaction &) = delete;
   ~PgTransaction() override {
-    if (is_over_ || s_->state() == ConnectionState::Closed || PQtransactionStatus(s_->conn) == PQTRANS_IDLE) return;
+    if (is_over_ || s_->state() == ConnectionState::Closed || !s_->in_transaction_or_busy()) return;
     if (s_->is_running || s_->is_unanswered) {
       s_->owes_rollback = true;
       return;
     }
+    if (std::exchange(s_->owes_begin, nullptr) != nullptr) return;
     // Send it, and leave the few bytes of the answer to whoever is next.
     if (!s_->sent(PQsendQuery(s_->conn, "ROLLBACK"))) {
       s_->lose({});
@@ -764,6 +822,7 @@ private:
       if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
     const bool commits = std::string_view(how) == "COMMIT";
     self->is_over_ = true; // whatever the answer: PostgreSQL ends the transaction
+    if (std::exchange(s->owes_begin, nullptr) != nullptr) co_return Result<void>{}; // it never heard of it
     auto r = co_await command(*s, how, DbError::TransactionFailed);
     if (!r) co_return std::unexpected(r.error());
     if (commits && *r != "COMMIT") { // "ROLLBACK": a statement had failed before
@@ -779,6 +838,7 @@ private:
     return [](SessionPtr s, std::string sql) -> Task<Result<void>> {
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+      if (s->owes_begin != nullptr) sql = std::string(std::exchange(s->owes_begin, nullptr)) + ';' + sql;
       auto r = co_await command(*s, std::move(sql), DbError::TransactionFailed);
       if (!r) co_return std::unexpected(r.error());
       co_return Result<void>{};
@@ -811,6 +871,7 @@ public:
     return [](SessionPtr s, std::shared_ptr<Prepared> q) -> Task<R> {
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+      if (const auto e = co_await begin_now(*s)) co_return std::unexpected(e);
       if (const auto e = co_await prepare_now(*s, *q, DbError::PrepareStatementFailed)) co_return std::unexpected(e);
       co_return std::make_unique<PgStatement>(s, q);
     }(s_, std::move(p));
@@ -829,6 +890,11 @@ public:
                                           "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN ISOLATION LEVEL SERIALIZABLE"};
     const auto i = static_cast<size_t>(level);
     if (i >= kBegin.size()) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    // The server hears of it together with the first statement.
+    if (!needs_tidying(*s_) && !s_->in_transaction()) {
+      s_->owes_begin = kBegin[i];
+      return R(std::make_unique<PgTransaction>(s_));
+    }
     return [](SessionPtr s, const char *sql) -> Task<R> {
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
@@ -836,8 +902,7 @@ public:
         s->error = "there is a transaction already";
         co_return std::unexpected(make_error_code(DbError::Busy));
       }
-      auto r = co_await command(*s, sql, DbError::TransactionFailed);
-      if (!r) co_return std::unexpected(r.error());
+      s->owes_begin = sql;
       co_return std::make_unique<PgTransaction>(s);
     }(s_, kBegin[i]);
   }
