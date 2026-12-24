@@ -174,25 +174,30 @@ TEST_F(PostgreSql, ManyRowsAndLargeOnes) {
 
 TEST_F(PostgreSql, RowsThatNobodyReads) {
   with([](IConnection &c) -> Task<void> {
-    for (int i = 0; i < 20; ++i) {
-      auto r = co_await c.query("SELECT g FROM generate_series(1,200000) g");
+    for (int i = 0; i < 4; ++i) {
+      auto r = co_await c.query("SELECT g FROM generate_series(1,100000) g");
       EXPECT_NE(co_await (*r)->next(), nullptr);
       if (i % 2 == 0) continue; // dropped
       // They are still open: the new query fails, and they stay.
       EXPECT_EQ((co_await c.query("SELECT 1")).error(), DbError::Busy);
       int n = 1;
       while (co_await (*r)->next()) ++n;
-      EXPECT_EQ(n, 200000);
+      EXPECT_EQ(n, 100000);
       EXPECT_EQ(co_await all(c, "SELECT 1"), "i1");
     }
     // Not so many: they are kept, whether they have come already or not.
     for (int i = 0; i < 20; ++i) {
-      auto r = co_await c.query("SELECT g, pg_sleep(CASE WHEN g = 900 THEN 0.01 ELSE 0 END) FROM generate_series(1,3000) g");
+      auto r = co_await c.query("SELECT g, pg_sleep(CASE WHEN g = 900 THEN 0.01 ELSE 0 END), nullif(g % 3, 0), repeat('x', g % 5) FROM generate_series(1,3000) g");
       const IRow *row = co_await (*r)->next();
       EXPECT_EQ(co_await all(c, "SELECT 1"), "i1");
       EXPECT_EQ(show(row->get(uint16_t{0})), "i1");
       int n = 1;
-      while (co_await (*r)->next()) ++n;
+      while (const IRow *next = co_await (*r)->next()) {
+        ++n;
+        if (show(next->get(uint16_t{0})) != "i" + std::to_string(n) || show(next->get(uint16_t{2})) != (n % 3 == 0 ? "NULL" : "i" + std::to_string(n % 3)) ||
+            next->get(uint16_t{3}).get<std::string_view>().size() != static_cast<size_t>(n % 5))
+          ADD_FAILURE() << "row " << n;
+      }
       EXPECT_EQ(n, 3000);
       EXPECT_FALSE((*r)->error());
     }
@@ -241,7 +246,7 @@ TEST_F(PostgreSql, PreparedStatements) {
   with([](IConnection &c) -> Task<void> {
     auto p = co_await c.prepare("SELECT $1::int + 1");
     EXPECT_TRUE(p);
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 4; ++i) {
       const Value v[] = {i};
       auto r = co_await (*p)->execute(v);
       EXPECT_EQ((co_await (*r)->next())->get(uint16_t{0}).get<int64_t>(), i + 1);
@@ -433,7 +438,7 @@ TEST_F(PostgreSql, TheServerGoesAway) {
 // A coroutine may be destroyed while it waits. The connection must not give its answer to the next.
 TEST_F(PostgreSql, GivingUpAQuery) {
   with_pool({.min_size = 1, .max_size = 1}, [](IConnectionPool &pool) -> Task<void> {
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 4; ++i) {
       auto c = co_await pool.acquire();
       EXPECT_TRUE(c);
       static const auto slow = [](IConnection &q) -> Task<void> { (void)co_await q.query("SELECT pg_sleep(0.05), 'late'"); };

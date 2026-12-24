@@ -1,83 +1,65 @@
 #pragma once
 
 /**
- * @file db/transaction.hpp
- * @brief Unit-of-work helper: run a closure inside a transaction with automatic
- *        commit/rollback and retry on transient (concurrency) errors.
+ * @file qbuem/db/transaction.hpp
+ * @brief Do something in a transaction, and again if another one was in the way.
  *
- * ## Usage
- * ```cpp
- * auto r = co_await db::with_transaction(*conn,
- *     [&](db::ITransaction& tx) -> qbuem::Task<qbuem::Result<void>> {
- *         auto a = co_await tx.execute("UPDATE acct SET bal=bal-$1 WHERE id=$2", from);
- *         if (!a) co_return qbuem::unexpected(a.error());
- *         auto b = co_await tx.execute("UPDATE acct SET bal=bal+$1 WHERE id=$2", to);
- *         if (!b) co_return qbuem::unexpected(b.error());
- *         co_return qbuem::Result<void>{};
- *     },
- *     db::IsolationLevel::Serializable);   // retries on 40001/40P01/deadlock/busy
- * ```
+ * @code
+ * const Result<int64_t> left = co_await with_transaction(*conn, [&](ITransaction &tx) -> Task<Result<int64_t>> {
+ *   const Value from[] = {amount, sender};
+ *   if (auto r = co_await tx.execute("UPDATE account SET balance = balance - $1 WHERE id = $2", from); !r)
+ *     co_return std::unexpected(r.error());          // undoes it
+ *   ...
+ *   co_return balance;                               // commits it
+ * }, IsolationLevel::Serializable);
+ * @endcode
  *
- * The closure must be idempotent across retries — on a transient failure the
- * whole block re-runs from a fresh BEGIN. Values produced inside should be
- * captured by reference (assigned only on the committed attempt) or re-read after
- * with_transaction returns success.
+ * The function may be called several times, each time in a new transaction: what it does besides
+ * the database has to allow that.
  */
 
-#include "db_error.hpp"
-
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/db/db_error.hpp>
 #include <qbuem/db/driver.hpp>
 
+#include <algorithm>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace qbuem::db {
 
 /**
- * Run `fn(ITransaction&)` inside a transaction: BEGIN → fn → COMMIT on success,
- * ROLLBACK on a returned error. If BEGIN, fn, or COMMIT fails with a transient
- * error (serialization failure / deadlock / lock timeout — see is_transient),
- * the whole transaction is retried, up to `max_retries` additional attempts.
- *
- * @param conn        Connection to run on (caller owns its lifetime).
- * @param fn          (ITransaction&) -> Task<Result<void>>; the unit of work.
- * @param level       Isolation level for each attempt.
- * @param max_retries Extra attempts after the first on a transient error.
- * @returns Result<void>{} on commit; the last error otherwise.
+ * @param fn `(ITransaction &) -> Task<Result<T>>`. Its transaction is committed if it returns a
+ *        value, and undone if it returns an error or throws.
+ * @param max_retries How often it is tried again after a serialization failure, a deadlock or a
+ *        lock that was not to be had (`is_transient()`), a little later each time.
+ * @returns What `fn` returned, once that is committed; otherwise the last error.
  */
 template <typename Fn>
-Task<Result<void>> with_transaction(IConnection& conn, Fn fn,
-                                    IsolationLevel level = IsolationLevel::ReadCommitted,
-                                    int max_retries = 3) {
-    std::error_code last;
-    for (int attempt = 0; attempt <= max_retries; ++attempt) {
-        auto tx_r = co_await conn.begin(level);
-        if (!tx_r) {
-            last = tx_r.error();
-            if (is_transient(last)) continue; // contended BEGIN — retry
-            co_return unexpected(last);
-        }
-        auto tx = std::move(*tx_r);
-
-        auto body = co_await fn(*tx);
-        if (!body) {
-            co_await tx->rollback();
-            last = body.error();
-            if (is_transient(last)) continue;
-            co_return unexpected(last);
-        }
-
-        auto commit_r = co_await tx->commit();
-        if (commit_r) co_return Result<void>{}; // committed
-        // A serialization failure is frequently reported at COMMIT (PostgreSQL).
-        // The txn is already aborted server-side; rollback() is best-effort.
-        co_await tx->rollback();
-        last = commit_r.error();
-        if (is_transient(last)) continue;
-        co_return unexpected(last);
+std::invoke_result_t<Fn &, ITransaction &> with_transaction(IConnection &conn, Fn fn, IsolationLevel level = IsolationLevel::ReadCommitted,
+                                                            int max_retries = 3) {
+  for (int attempt = 0;; ++attempt) {
+    std::error_code error;
+    if (auto tx = co_await conn.begin(level); !tx) {
+      error = tx.error();
+    } else {
+      auto result = co_await fn(**tx);
+      if (result) {
+        const auto r = co_await (*tx)->commit();
+        if (r) co_return result;
+        error = r.error();
+      } else {
+        error = result.error();
+        (void)co_await (*tx)->rollback();
+      }
     }
-    co_return unexpected(last); // retries exhausted
+    if (attempt >= max_retries || !is_transient(error)) co_return std::unexpected(error);
+    // Those who were in each other's way are not to meet again: a different time for each connection.
+    const auto part = static_cast<int>(reinterpret_cast<std::uintptr_t>(&conn) / 64 % 8);
+    co_await sleep((1 << std::min(attempt, 6)) + part);
+  }
 }
 
 } // namespace qbuem::db

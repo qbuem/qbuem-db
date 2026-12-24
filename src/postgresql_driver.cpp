@@ -6,7 +6,7 @@
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/db/connection_pool.hpp>
-#include <qbuem/db/sql_placeholders.hpp>
+#include <qbuem/db/identifier.hpp>
 #include <qbuem/net/dns.hpp>
 
 #include <libpq-fe.h>
@@ -479,8 +479,7 @@ public:
       case PGRES_TUPLES_CHUNK:
 #endif
         count(r.get()); // the last one may have it
-        unread_ += PQresultMemorySize(r.get());
-        stash_.push_back(std::move(r));
+        keep(std::move(r));
         return true;
       case PGRES_TUPLES_OK: count(r.get()); break; // the last one, always without rows
       default:
@@ -519,6 +518,25 @@ private:
     while (!self->pull());
     running.is_over = !self->has_more_;
     co_return self->first_of_stash();
+  }
+  /// Before version 17 libpq has a result of 2 KB and more for each row: those that have to wait are put together.
+  void keep(Res r) {
+    constexpr int kTogether = 256;
+    if (!stash_.empty() && PQntuples(r.get()) == 1 && PQntuples(stash_.back().get()) < kTogether) {
+      PGresult *last = stash_.back().get();
+      const size_t before = PQresultMemorySize(last);
+      const int at = PQntuples(last);
+      bool ok = true;
+      for (int i = 0; ok && i < PQnfields(r.get()); ++i) {
+        const bool is_null = PQgetisnull(r.get(), 0, i) != 0;
+        ok = PQsetvalue(last, at, i, is_null ? nullptr : PQgetvalue(r.get(), 0, i), is_null ? -1 : PQgetlength(r.get(), 0, i)) != 0;
+      }
+      unread_ += PQresultMemorySize(last) - before;
+      if (ok) return;
+      if (PQntuples(last) > at) throw std::bad_alloc(); // half a row
+    }
+    unread_ += PQresultMemorySize(r.get());
+    stash_.push_back(std::move(r));
   }
   const IRow *first_of_stash() noexcept {
     if (stash_.empty()) return nullptr;

@@ -7,7 +7,7 @@
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/recycler.hpp>
 #include <qbuem/db/connection_pool.hpp>
-#include <qbuem/db/sql_placeholders.hpp>
+#include <qbuem/db/identifier.hpp>
 
 #include <sqlite3.h>
 
