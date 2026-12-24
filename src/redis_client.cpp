@@ -1,847 +1,933 @@
-#include "redis_client.hpp"
-#include "resp_parser.hpp"
+#include <qbuem/db/redis_client.hpp>
 
-#include <qbuem/core/reactor.hpp>
-#include <qbuem/core/task.hpp>
+#include "detail/dsn.hpp"
+#include "detail/numbers.hpp"
 
-#include <arpa/inet.h>
-#include <charconv>
-#include <coroutine>
-#include <cstring>
-#include <fcntl.h>
-#include <format>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <stdexcept>
-#include <sys/socket.h>
-#include <unistd.h>
-
-using namespace qbuem;
-
-namespace qbuem_routine::redis {
-
-// ── DSN parser ───────────────────────────────────────────────────────────────
-
-struct RedisDsn {
-    std::string host{"127.0.0.1"};
-    uint16_t    port{6379};
-    std::string password;
-    std::string username;
-    int         db{0};
-};
-
-static RedisDsn parse_dsn(std::string_view dsn) {
-    RedisDsn result;
-    if (dsn.starts_with("redis://"))  dsn.remove_prefix(8);
-
-    // user:pass@
-    if (auto at = dsn.find('@'); at != std::string_view::npos) {
-        auto creds = dsn.substr(0, at);
-        dsn = dsn.substr(at + 1);
-        if (auto colon = creds.find(':'); colon != std::string_view::npos) {
-            result.username = std::string(creds.substr(0, colon));
-            result.password = std::string(creds.substr(colon + 1));
-        } else {
-            result.password = std::string(creds);
-        }
-    }
-
-    // host:port/db
-    if (auto slash = dsn.find('/'); slash != std::string_view::npos) {
-        auto db_str = dsn.substr(slash + 1);
-        dsn = dsn.substr(0, slash);
-        if (!db_str.empty())
-            std::from_chars(db_str.data(), db_str.data() + db_str.size(), result.db);
-    }
-
-    if (auto colon = dsn.rfind(':'); colon != std::string_view::npos) {
-        result.host = std::string(dsn.substr(0, colon));
-        auto port_sv = dsn.substr(colon + 1);
-        std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), result.port);
-    } else if (!dsn.empty()) {
-        result.host = std::string(dsn);
-    }
-
-    return result;
-}
-
-// ── RESP2 encoder ────────────────────────────────────────────────────────────
-
-static std::string encode_resp(const std::vector<std::string>& args) {
-    std::string buf;
-    // *<N>\r\n  +  per arg: $<len>\r\n<data>\r\n  ≈ 16 + 8*N + sum(sizes)
-    std::size_t total = 16;
-    for (const auto& a : args) total += 8 + a.size();
-    buf.reserve(total);
-    char tmp[24]; // to_chars stack buffer — avoids std::to_string temporary allocation
-    buf += '*';
-    auto [e1, _1] = std::to_chars(tmp, tmp + sizeof(tmp), args.size());
-    buf.append(tmp, e1);
-    buf += "\r\n";
-    for (const auto& arg : args) {
-        buf += '$';
-        auto [e2, _2] = std::to_chars(tmp, tmp + sizeof(tmp), arg.size());
-        buf.append(tmp, e2);
-        buf += "\r\n";
-        buf += arg;
-        buf += "\r\n";
-    }
-    return buf;
-}
-
-// ── RESP2 parser ─────────────────────────────────────────────────────────────
-// The hardened, bounds-checked RespParser lives in resp_parser.hpp (extracted so
-// it can be unit-tested against crafted/untrusted server input without a socket).
-
-// ── Reactor-based async awaiters ─────────────────────────────────────────────
-
-struct RedisReadAwaiter {
-    int          fd;
-    RespParser*  parser;
-    RedisValue   result;
-    bool         error{false};
-
-    bool await_ready() noexcept {
-        // return immediately if a complete response is already buffered
-        return parser->has_complete();
-    }
-
-    void await_suspend(std::coroutine_handle<> h) noexcept {
-        auto* reactor = Reactor::current();
-        reactor->register_event(fd, EventType::Read,
-            [this, h, reactor](int) mutable {
-                char tmp[4096];
-                const ssize_t n = ::read(fd, tmp, sizeof(tmp));
-                if (n > 0) {
-                    parser->feed(tmp, static_cast<size_t>(n));
-                    if (!parser->has_complete()) return; // wait for the rest
-                } else {
-                    error = true;
-                }
-                // unregister_event destroys THIS lambda (the reactor owns it), so
-                // copy everything still needed to stack locals first and touch no
-                // captured state afterwards — otherwise it is a use-after-free.
-                auto* r      = reactor;
-                auto  handle = h;
-                r->unregister_event(fd, EventType::Read);
-                r->post([handle]() mutable { handle.resume(); });
-            });
-    }
-
-    RedisValue await_resume() noexcept {
-        if (error) return {};
-        return parser->parse();
-    }
-};
-
-struct RedisWriteAwaiter {
-    int         fd;
-    std::string data;
-    std::size_t sent{0};
-    bool        error{false};
-
-    bool await_ready() noexcept {
-        // attempt immediate write
-        while (sent < data.size()) {
-            const ssize_t n = ::write(fd, data.data() + sent, data.size() - sent);
-            if (n > 0) { sent += static_cast<size_t>(n); continue; }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
-            error = true; return true;
-        }
-        return true;
-    }
-
-    void await_suspend(std::coroutine_handle<> h) noexcept {
-        auto* reactor = Reactor::current();
-        reactor->register_event(fd, EventType::Write,
-            [this, h, reactor](int) mutable {
-                while (sent < data.size()) {
-                    const ssize_t n = ::write(fd, data.data() + sent,
-                                              data.size() - sent);
-                    if (n > 0) { sent += static_cast<size_t>(n); continue; }
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-                    error = true; break;
-                }
-                if (sent >= data.size() || error) {
-                    // See RedisReadAwaiter: unregister_event frees this lambda, so
-                    // copy what we need to locals before calling it.
-                    auto* r      = reactor;
-                    auto  handle = h;
-                    r->unregister_event(fd, EventType::Write);
-                    r->post([handle]() mutable { handle.resume(); });
-                }
-            });
-    }
-
-    bool await_resume() noexcept { return !error && sent == data.size(); }
-};
-
-// ── Connection helpers ────────────────────────────────────────────────────────
-
-static int connect_tcp(const RedisDsn& dsn) {
-    struct addrinfo hints{}, *res = nullptr;
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    const auto port_str = std::to_string(dsn.port);
-    if (::getaddrinfo(dsn.host.c_str(), port_str.c_str(), &hints, &res) != 0)
-        return -1;
-
-    int fd = -1;
-    for (auto* rp = res; rp; rp = rp->ai_next) {
-#ifdef __linux__
-        fd = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                      rp->ai_protocol);
-#else
-        fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd >= 0) {
-            ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-            ::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD) | FD_CLOEXEC);
-        }
+#include <qbuem/core/cancel.hpp>
+#include <qbuem/core/ring_queue.hpp>
+#include <qbuem/net/dns.hpp>
+#include <qbuem/net/tcp_stream.hpp>
+#include <qbuem/net/unix_socket.hpp>
+#include <qbuem/pipeline/async_channel.hpp>
+#ifdef QBUEM_DB_HAS_TLS
+#include <qbuem/transport/tls_transport.hpp>
 #endif
-        if (fd < 0) continue;
 
-        // TCP_NODELAY: minimize latency (Redis sends many small packets)
-        const int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <span>
+#include <sys/socket.h>
 
-        const int rc = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
-        if (rc == 0 || errno == EINPROGRESS) break;
-        ::close(fd); fd = -1;
-    }
-    ::freeaddrinfo(res);
-    return fd;
+namespace qbuem::redis {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+// ── Where to connect to ──────────────────────────────────────────────────────────────────────────
+
+Result<RedisConfig> RedisConfig::from(std::string_view dsn) {
+  std::string &why = db::detail::connect_error();
+  why.clear();
+  const auto d = db::detail::Dsn::of(dsn, why);
+  if (!d) return std::unexpected(db_error(DbError::InvalidArgument));
+  const auto fail = [&why](std::string text) {
+    why = std::move(text);
+    return std::unexpected(db_error(DbError::InvalidArgument));
+  };
+  RedisConfig c;
+  std::string database;
+  if (d->scheme == "unix" || d->scheme == "redis+unix") {
+    if (!d->host.empty() || d->path.empty()) return fail("it is unix:///path/to/socket");
+    c.path = '/' + d->path;
+  } else if (d->scheme == "redis" || d->scheme == "rediss") {
+    c.tls = d->scheme == "rediss";
+    if (!d->host.empty()) c.host = d->host;
+    if (d->port != 0) c.port = d->port;
+    database = d->path;
+  } else {
+    return fail("the scheme is redis, rediss or unix");
+  }
+  c.user = d->user;
+  c.password = d->password;
+  const auto number = [](std::string_view s, auto &to) { return db::detail::Dsn::number(s, to); };
+  for (const auto &[name, value] : d->parameters) {
+    bool ok = true;
+    if (name == "db") database = value;
+    else if (name == "name") c.name = value;
+    else if (name == "timeout_ms") ok = number(value, c.timeout_ms);
+    else if (name == "connect_timeout_ms") ok = number(value, c.connect_timeout_ms);
+    else return fail("unknown parameter " + name);
+    if (!ok) return fail("wrong value of " + name);
+  }
+  if (!database.empty() && (!number(database, c.database) || c.database < 0)) return fail("the database is a number");
+  return c;
 }
 
-struct RedisConnectAwaiter {
-    int fd;
-    bool error{false};
+namespace detail {
 
-    // Always wait for the socket to become writable before proceeding.  A
-    // non-blocking connect() returns EINPROGRESS, and getsockopt(SO_ERROR) reads 0
-    // *while still connecting* — so a SO_ERROR fast-path would report "ready"
-    // before the handshake completes.  Writing to a still-connecting socket then
-    // fails (ENOTCONN on macOS/BSD), which surfaced as a spurious ConnectionFailed
-    // on the very first command.  The writable event fires once connect() resolves
-    // (immediately for an already-connected loopback socket), and await_suspend
-    // verifies SO_ERROR at that point.
-    bool await_ready() noexcept { return false; }
+// ── Values ───────────────────────────────────────────────────────────────────────────────────────
 
-    void await_suspend(std::coroutine_handle<> h) noexcept {
-        auto* reactor = Reactor::current();
-        reactor->register_event(fd, EventType::Write,
-            [this, h, reactor](int) mutable {
-                int err = 0;
-                socklen_t len = sizeof(err);
-                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-                error = (err != 0);
-                // See RedisReadAwaiter: unregister_event frees this lambda, so
-                // copy what we need to locals before calling it.
-                auto* r      = reactor;
-                auto  handle = h;
-                r->unregister_event(fd, EventType::Write);
-                r->post([handle]() mutable { handle.resume(); });
-            });
+void put_double(std::string &out, double v) {
+  std::array<char, db::detail::kNumberSize> text{};
+  put_text(out, {text.data(), db::detail::put_number(text.data(), v)}); // the shortest that is the same number
+}
+
+bool read(RedisValue &v, int64_t &to) {
+  if (v.type() == RedisValue::Type::String) return db::detail::to_int(v.as_string(), to);
+  to = v.as_int();
+  return v.type() == RedisValue::Type::Integer;
+}
+bool read(RedisValue &v, double &to) {
+  if (v.type() == RedisValue::Type::String) return db::detail::to_double(v.as_string(), to);
+  to = static_cast<double>(v.as_int());
+  return v.type() == RedisValue::Type::Integer;
+}
+bool read(RedisValue &v, bool &to) {
+  to = v.as_int() != 0 || v.is_ok();
+  return v.type() == RedisValue::Type::Integer || v.is_ok() || v.is_null(); // SET with NX says OK or nothing
+}
+bool read(RedisValue &v, std::string &to) {
+  if (v.type() == RedisValue::Type::Integer) to = std::to_string(v.as_int());
+  else to = v.take_string();
+  return v.type() == RedisValue::Type::Integer || v.type() == RedisValue::Type::String;
+}
+
+namespace {
+
+std::error_code error_of(std::string_view text) {
+  const std::string_view kind = text.substr(0, text.find(' '));
+  if (kind == "NOAUTH" || kind == "WRONGPASS" || kind == "NOPERM" || text == "ERR invalid password") return db_error(DbError::AuthenticationFailed);
+  if (kind == "EXECABORT") return db_error(DbError::TransactionFailed);
+  return db_error(DbError::QueryFailed);
+}
+
+// ── One connection to the server, for as long as it lasts ────────────────────────────────────────
+
+struct Wire {
+  TcpStream tcp;                     ///< Or a Unix socket: the same calls do for it.
+  std::unique_ptr<ITransport> other; ///< In place of it.
+  std::vector<char> buffer = std::vector<char>(size_t{16} * 1024);
+  RespParser parser;
+  Task<void> reader = Task<void>(nullptr);
+  Task<void> writer = Task<void>(nullptr);
+
+  [[nodiscard]] int fd() const noexcept { return tcp.fd(); }
+  void leave_reactor() noexcept { other != nullptr ? other->leave_reactor() : tcp.leave_reactor(); }
+
+  /// Where to read to: straight into a long string if there is one. What has come is `took()` then.
+  [[nodiscard]] std::span<char> room() {
+    const auto direct = parser.room();
+    return direct.empty() ? std::span<char>(buffer) : direct;
+  }
+  [[nodiscard]] std::string_view took(std::span<char> room, size_t n) noexcept {
+    if (room.data() == buffer.data()) return {room.data(), n};
+    parser.received(n);
+    return {};
+  }
+
+  Task<Result<void>> send_all(std::string_view s) {
+    if (other == nullptr) co_return co_await tcp.write_all(std::as_bytes(std::span(s)));
+    while (!s.empty()) {
+      const auto n = co_await other->write(std::as_bytes(std::span(s)));
+      if (!n) co_return std::unexpected(n.error());
+      s.remove_prefix(*n);
     }
-
-    bool await_resume() noexcept { return !error; }
+    co_return Result<void>{};
+  }
 };
+using WirePtr = std::unique_ptr<Wire>;
 
-// ── RedisClientImpl ───────────────────────────────────────────────────────────
+std::unexpected<std::error_code> refused(DbError e, std::string text) {
+  db::detail::connect_error() = std::move(text);
+  return std::unexpected(db_error(e));
+}
 
-class RedisClientImpl {
+Task<Result<WirePtr>> open(const RedisConfig &config) {
+  auto w = std::make_unique<Wire>();
+  if (config.connector || config.tls) {
+    RedisConfig::Connector connector = config.connector;
+#ifdef QBUEM_DB_HAS_TLS
+    if (!connector) {
+      static const auto context = TlsContext::client();
+      if (!context) co_return refused(DbError::ConnectionFailed, context.error().message());
+      connector = tls_connector(*context);
+    }
+#endif
+    if (!connector) co_return refused(DbError::ConnectionFailed, "built without TLS: give a connector");
+    auto t = co_await connector(config.host, config.port);
+    if (!t) co_return refused(DbError::ConnectionFailed, t.error().message());
+    w->other = std::move(*t);
+  } else if (!config.path.empty()) {
+    auto s = co_await UnixSocket::connect(config.path);
+    if (!s) co_return refused(DbError::ConnectionFailed, s.error().message());
+    w->tcp = TcpStream(s->release());
+  } else {
+    auto s = co_await connect_tcp(config.host, config.port);
+    if (!s) co_return refused(DbError::ConnectionFailed, s.error().message());
+    w->tcp = std::move(*s);
+    w->tcp.set_nodelay(true);
+    w->tcp.set_keepalive(true);
+  }
+
+  std::string hello;
+  int missing = 1;
+  if (!config.password.empty()) {
+    if (config.user.empty()) put_command(hello, "AUTH", config.password);
+    else put_command(hello, "AUTH", config.user, config.password);
+    ++missing;
+  }
+  if (config.database != 0) {
+    put_command(hello, "SELECT", config.database);
+    ++missing;
+  }
+  if (!config.name.empty()) {
+    put_command(hello, "CLIENT", "SETNAME", config.name);
+    ++missing;
+  }
+  put_command(hello, "PING"); // is it Redis, and does it want a password?
+  if (const auto r = co_await w->send_all(hello); !r) co_return refused(DbError::ConnectionFailed, r.error().message());
+  while (missing != 0) {
+    const auto room = w->room();
+    Result<size_t> n;
+    if (w->other != nullptr) n = co_await w->other->read(std::as_writable_bytes(room));
+    else n = co_await w->tcp.read(std::as_writable_bytes(room));
+    if (!n || *n == 0) co_return refused(DbError::ConnectionFailed, n ? "the server has closed the connection" : n.error().message());
+    std::string_view data = w->took(room, *n);
+    while (true) {
+      const auto got = w->parser.parse(data);
+      if (got == RespParser::Got::Nothing) break;
+      if (got == RespParser::Got::Garbage || missing == 0) co_return refused(DbError::ConnectionFailed, "this is not a Redis server");
+      const auto v = w->parser.take();
+      --missing;
+      if (!v.is_error() || (missing == 0 && v.as_string().starts_with("NOPERM"))) continue;
+      const bool who = error_of(v.as_string()) == DbError::AuthenticationFailed || v.as_string().starts_with("ERR AUTH");
+      co_return refused(who ? DbError::AuthenticationFailed : DbError::ConnectionFailed, std::string(v.as_string()));
+    }
+  }
+  co_return w;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized" // of the variant inside of a Step, which knows better
+#endif
+Task<Result<WirePtr>> open_in_time(const RedisConfig &config) {
+  if (config.connect_timeout_ms == 0) co_return co_await open(config);
+  auto opening = with_timeout(open(config), std::chrono::milliseconds(config.connect_timeout_ms));
+  auto w = co_await opening;
+  if (!w && w.error() == std::errc::timed_out) co_return refused(DbError::ConnectionFailed, "no answer in time");
+  co_return w;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+} // namespace
+
+// ── What the calls of all coroutines go through ──────────────────────────────────────────────────
+
+class RedisConnection {
 public:
-    RedisClientImpl(int fd, RedisDsn dsn) noexcept
-        : fd_(fd), dsn_(std::move(dsn)) {}
+  explicit RedisConnection(RedisConfig c) : config_(std::move(c)) {}
+  RedisConnection(const RedisConnection &) = delete;
+  RedisConnection &operator=(const RedisConnection &) = delete;
+  ~RedisConnection() {
+    if (watch_) watch_->connection = nullptr;
+    // Nobody can tell them later.
+    fail_all(DbError::ConnectionLost, "the client is gone");
+    if (is_queued_) reactor_->cancel_soon(&flush_);
+    if (buries_) reactor_->cancel_soon(&bury_);
+  }
 
-    ~RedisClientImpl() { close_fd(); }
-
-    RedisClientImpl(const RedisClientImpl&)            = delete;
-    RedisClientImpl& operator=(const RedisClientImpl&) = delete;
-
-    // On connection drop: reconnect and re-run AUTH + SELECT
-    Task<bool> reconnect() {
-        close_fd();
-        parser_ = RespParser{};
-
-        const int fd = connect_tcp(dsn_);
-        if (fd < 0) co_return false;
-
-        RedisConnectAwaiter conn_aw{fd};
-        if (!conn_aw.await_ready()) {
-            if (!co_await conn_aw) { ::close(fd); co_return false; }
-        }
-        fd_ = fd;
-
-        if (!dsn_.password.empty()) {
-            std::vector<std::string> auth_args;
-            if (!dsn_.username.empty())
-                auth_args = {"AUTH", dsn_.username, dsn_.password};
-            else
-                auth_args = {"AUTH", dsn_.password};
-            auto r = co_await send_once(std::move(auth_args));
-            if (!r || !(*r).is_ok()) { close_fd(); co_return false; }
-        }
-        if (dsn_.db > 0) {
-            auto r = co_await send_once({"SELECT", std::to_string(dsn_.db)});
-            if (!r) { close_fd(); co_return false; }
-        }
-        co_return true;
+  std::string *begin(CallBase &c, std::string_view name) {
+    if (is_forbidden(name)) return refuse(c, db_error(DbError::InvalidArgument), "not with this client");
+    Reactor *r = Reactor::current();
+    if (r == nullptr) return refuse(c, std::make_error_code(std::errc::resource_unavailable_try_again), "no reactor in this thread");
+    if (reactor_ == nullptr) reactor_ = r;
+    else if (reactor_ != r) return refuse(c, std::make_error_code(std::errc::operation_not_permitted), "the client belongs to another thread");
+    if (session_ == Session::Lost) return refuse(c, db_error(DbError::ConnectionLost), "nobody has watched since the connection broke");
+    return &out_;
+  }
+  /// The command is in `out_`, and gets `count` answers.
+  void sent(CallBase &c, uint32_t count, std::chrono::milliseconds longer, bool is_exec = false) {
+    if (!is_queued_) now_ = Clock::now();
+    const auto since = longer == std::chrono::milliseconds::max() ? Clock::time_point::max() : now_ + longer;
+    const size_t before = slots_.size();
+    try {
+      for (uint32_t i = 1; i <= count; ++i) slots_.push_back({.call = &c, .since = since, .is_last = i == count, .is_exec = is_exec});
+    } catch (...) {
+      while (slots_.size() > before) slots_.pop_back();
+      throw;
     }
+    c.connection_ = this;
+    c.first_ = answered_ + before;
+    c.count_ = count;
+    schedule();
+  }
 
-    // On ConnectionFailed: reconnect then retry once
-    Task<Result<RedisValue>> send(std::vector<std::string> args) {
-        auto r = co_await send_once(args);
-        if (r || r.error() != db_error(DbError::ConnectionFailed))
-            co_return r;
-
-        // retry after reconnect
-        if (!co_await reconnect())
-            co_return unexpected(db_error(DbError::ConnectionFailed));
-        co_return co_await send_once(std::move(args));
+  // For a call that moves, or goes away.
+  void replace(const CallBase &c, CallBase *by) noexcept {
+    for (uint32_t i = 0; i < c.count_; ++i) {
+      const uint64_t at = c.first_ + i;
+      if (at >= answered_) slots_[at - answered_].call = by;
     }
+  }
 
-    [[nodiscard]] int fd() const noexcept { return fd_; }
+  // Sessions: WATCH and MULTI are worth nothing on another connection.
+  enum class Session : uint8_t { None, Open, Ending, Lost };
+  void open_session() noexcept { session_ = Session::Open; }
+  /// False if it was lost.
+  bool end_session(CallBase &c) {
+    if (session_ == Session::Lost) {
+      session_ = Session::None;
+      refuse(c, db_error(DbError::ConnectionLost), "the connection broke since watch() or multi()");
+      return false;
+    }
+    if (session_ == Session::Open) session_ = Session::Ending;
+    return true;
+  }
+
+  Task<Result<void>> connect() {
+    reactor_ = Reactor::current();
+    if (reactor_ == nullptr) co_return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+    auto w = co_await open_in_time(config_);
+    if (!w) co_return std::unexpected(w.error());
+    use(std::move(*w));
+    co_return Result<void>{};
+  }
+
+  void rest() noexcept {
+    if (reactor_ == nullptr) return;
+    if (is_queued_) reactor_->cancel_soon(&flush_);
+    is_queued_ = false;
+    if (!slots_.empty() || session_ != Session::None || state_ == State::Connecting) { // whatever it was: not for the next one
+      connecting_ = Task<void>(nullptr);
+      fail_all(DbError::ConnectionLost, "the connection was given back");
+      if (wire_) graves_.push_back(std::move(wire_));
+      out_.clear();
+      state_ = State::Down;
+      session_ = Session::None;
+      is_session_sent_ = false;
+    }
+    if (buries_) reactor_->cancel_soon(&bury_);
+    buries_ = false;
+    graves_.clear();
+    if (wire_) wire_->leave_reactor();
+    if (watch_) watch_->connection = nullptr;
+    watch_.reset();
+    reactor_ = nullptr;
+  }
+
+  [[nodiscard]] bool is_up() const noexcept { return state_ == State::Up; }
+  [[nodiscard]] std::string_view message() const noexcept { return *message_; }
 
 private:
-    void close_fd() noexcept {
-        if (fd_ < 0) return;
-        auto* reactor = Reactor::current();
-        if (reactor) {
-            reactor->unregister_event(fd_, EventType::Read);
-            reactor->unregister_event(fd_, EventType::Write);
-        }
-        ::close(fd_);
-        fd_ = -1;
+  friend class CallBase;
+  static constexpr int kMaxRetries = 2;
+  enum class State : uint8_t { Down, Connecting, Up };
+  struct Slot {
+    CallBase *call; ///< Or nobody waits any more.
+    Clock::time_point since;
+    bool is_last; ///< Of the answers for this call.
+    bool is_exec;
+  };
+  /// Outlives the connection in the timer.
+  struct Watch {
+    RedisConnection *connection;
+  };
+  template <void (RedisConnection::*F)()>
+  struct Later final : Reactor::Soon {
+    explicit Later(RedisConnection *c) : connection(c) {
+      run_ = [](Reactor::Soon *s) { (static_cast<Later *>(s)->connection->*F)(); };
     }
+    RedisConnection *connection;
+  };
 
-    Task<Result<RedisValue>> send_once(std::vector<std::string> args) {
-        auto encoded = encode_resp(args);
-
-        // write
-        RedisWriteAwaiter write_aw{fd_, std::move(encoded)};
-        if (!write_aw.await_ready()) {
-            if (!co_await write_aw)
-                co_return unexpected(db_error(DbError::ConnectionFailed));
-        } else if (write_aw.error) {
-            co_return unexpected(db_error(DbError::ConnectionFailed));
-        }
-
-        // read
-        RedisReadAwaiter read_aw{fd_, &parser_};
-        RedisValue val;
-        if (read_aw.await_ready()) {
-            val = parser_.parse();
-        } else {
-            val = co_await read_aw;
-            if (read_aw.error)
-                co_return unexpected(db_error(DbError::ConnectionFailed));
-        }
-
-        if (val.is_error())
-            co_return unexpected(db_error(DbError::QueryFailed));
-
-        co_return val;
+  static bool is_forbidden(std::string_view name) noexcept {
+    const auto is = [name](std::string_view other) {
+      return std::ranges::equal(name, other, [](char a, char b) { return (a & ~0x20) == b; });
+    };
+    switch (name.size()) {
+    case 4: return is("QUIT") || is("SYNC");
+    case 5: return is("HELLO") || is("RESET") || is("PSYNC");
+    case 7: return is("MONITOR");
+    case 9: return is("SUBSCRIBE");
+    case 10: return is("PSUBSCRIBE") || is("SSUBSCRIBE");
+    default: return false;
     }
+  }
 
-    int        fd_;
-    RedisDsn   dsn_;
-    RespParser parser_;
+  std::string *refuse(CallBase &c, std::error_code e, const char *text) {
+    fail(c, e, text);
+    return nullptr;
+  }
+  void fail(CallBase &c, std::error_code e, std::string_view text) {
+    c.error_ = e;
+    c.value_ = RedisValue::error(std::string(text));
+    c.message_ = message_;
+    arrive(c);
+  }
+  void arrive(CallBase &c) noexcept {
+    c.connection_ = nullptr;
+    c.is_here_ = true;
+    if (!c.handle_) return;
+    c.reactor_ = reactor_;
+    reactor_->run_soon(&c);
+  }
+  /// @param is_late The first call has waited too long; those in line behind it are only unlucky.
+  void fail_all(std::error_code e, std::string_view text, bool is_late = false) {
+    const CallBase *late = is_late && !slots_.empty() ? slots_.front().call : nullptr;
+    while (!slots_.empty()) {
+      const Slot s = slots_.front();
+      slots_.pop_front();
+      ++answered_;
+      if (s.call != nullptr && s.is_last) fail(*s.call, s.call == late ? std::make_error_code(std::errc::timed_out) : e, text);
+    }
+    has_sent_ = false;
+  }
+
+  /// False if nobody has asked for it.
+  bool deliver(RedisValue v) {
+    if (slots_.empty()) return false;
+    const Slot s = slots_.front();
+    slots_.pop_front();
+    ++answered_;
+    retries_ = 0;
+    if (slots_.empty()) has_sent_ = false;
+    if (s.call == nullptr) return true;
+    CallBase &c = *s.call;
+    if (v.is_error() && !c.error_) { // of a transaction the first one says what was wrong
+      c.error_ = s.is_exec ? db_error(DbError::TransactionFailed) : error_of(v.as_string());
+      c.value_ = std::move(v);
+      c.message_ = message_;
+    } else if (s.is_last && !c.error_) {
+      c.value_ = std::move(v);
+      if (s.is_exec && c.value_.is_null()) {
+        fail(c, db_error(DbError::SerializationFailure), "what was watched has changed");
+        return true;
+      }
+    }
+    if (s.is_last) arrive(c);
+    return true;
+  }
+
+  // ── The connection ─────────────────────────────────────────────────────────
+
+  void use(WirePtr w) {
+    wire_ = std::move(w);
+    state_ = State::Up;
+    const auto now = Clock::now();
+    for (size_t i = 0; i < slots_.size(); ++i) // their time begins now
+      if (slots_[i].since < now) slots_[i].since = now;
+    wire_->reader = read(*wire_);
+    wire_->reader.start(); // up to the point where it waits for something to do
+  }
+  Task<void> reconnect() {
+    auto w = co_await open_in_time(config_);
+    if (!w) {
+      state_ = State::Down;
+      out_.clear();
+      if (session_ != Session::None) session_ = session_ == Session::Open ? Session::Lost : Session::None;
+      fail_all(w.error(), std::string(db::last_connect_error()));
+      co_return;
+    }
+    use(std::move(*w));
+    flush();
+  }
+
+  /// Calls of which nothing has been sent go to the next connection, the others get an error.
+  void lose(std::string_view why, bool is_late = false) {
+    state_ = State::Down;
+    idle_ = nullptr;
+    is_writing_ = false;
+    graves_.push_back(std::move(wire_)); // its coroutines may be what is running
+    if (!buries_) {
+      buries_ = true;
+      reactor_->run_soon(&bury_);
+    }
+    if (has_sent_ || is_session_sent_ || ++retries_ > kMaxRetries) {
+      out_.clear();
+      is_session_sent_ = false;
+      session_ = session_ == Session::Open ? Session::Lost : Session::None;
+      fail_all(db_error(DbError::ConnectionLost), why, is_late);
+      retries_ = 0;
+    }
+    if (!slots_.empty()) schedule();
+  }
+
+  void schedule() {
+    if (is_queued_) return;
+    is_queued_ = true;
+    reactor_->run_soon(&flush_); // after the others that are about to run: their commands go along
+  }
+  void flush_now() {
+    is_queued_ = false;
+    flush();
+  }
+  void flush() {
+    if (state_ == State::Down && !slots_.empty()) {
+      state_ = State::Connecting;
+      connecting_ = reconnect();
+      connecting_.start();
+      return;
+    }
+    if (state_ != State::Up) return;
+    if (idle_) { // has the server closed it meanwhile? Costs a system call only if something has happened.
+      std::exchange(idle_, nullptr).resume();
+      if (state_ != State::Up) return;
+    }
+    if (is_writing_ || out_.empty()) return;
+    start_timer();
+    size_t done = 0;
+    if (wire_->other == nullptr) {
+      ssize_t n = 0;
+      do n = ::send(wire_->fd(), out_.data(), out_.size(), MSG_DONTWAIT | qbuem::detail::kNoSignal);
+      while (n < 0 && errno == EINTR);
+      if (n < 0 && !qbuem::detail::would_block(errno)) return lose(std::error_code(errno, std::system_category()).message());
+      done = static_cast<size_t>(std::max<ssize_t>(n, 0));
+    }
+    has_sent_ = true;
+    if (session_ == Session::Open) {
+      is_session_sent_ = true;
+    } else if (session_ == Session::Ending) {
+      session_ = Session::None;
+      is_session_sent_ = false;
+    }
+    if (done == out_.size()) return clear(out_);
+    is_writing_ = true;
+    wire_->writer = write(*wire_, done);
+    wire_->writer.start();
+  }
+  static void clear(std::string &s) {
+    s.clear();
+    if (s.capacity() > size_t{1024} * 1024) s = {};
+  }
+
+  Task<void> write(Wire &w, size_t done) {
+    std::string now;
+    while (!out_.empty()) {
+      now.swap(out_);
+      const auto r = co_await w.send_all(std::string_view(now).substr(done));
+      done = 0;
+      if (wire_.get() != &w) co_return; // broken meanwhile
+      if (!r) {
+        lose(r.error().message());
+        co_return;
+      }
+      clear(now);
+    }
+    is_writing_ = false;
+  }
+
+  struct Idle {
+    RedisConnection *connection;
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const noexcept { connection->idle_ = h; }
+    void await_resume() const noexcept {}
+  };
+  Task<void> read(Wire &w) {
+    bool has_begun = false;
+    while (true) {
+      // Without anybody who waits it has nothing to do with the reactor, which may end before the client does.
+      if (slots_.empty() || !has_begun) co_await Idle{this};
+      has_begun = true;
+      const auto room = w.room();
+      Result<size_t> n;
+      if (w.other != nullptr) n = co_await w.other->read(std::as_writable_bytes(room));
+      else n = co_await w.tcp.read(std::as_writable_bytes(room));
+      if (wire_.get() != &w) co_return; // broken meanwhile
+      if (!n || *n == 0) {
+        lose(n ? "the server has closed the connection" : n.error().message());
+        co_return;
+      }
+      if (!has_sent_) { // the server says good-bye, for which nobody has asked
+        lose("the server has closed the connection");
+        co_return;
+      }
+      std::string_view data = w.took(room, *n);
+      while (true) {
+        const auto got = w.parser.parse(data);
+        if (got == RespParser::Got::Nothing) break;
+        if (got == RespParser::Got::Answer && deliver(w.parser.take())) continue;
+        has_sent_ = true;
+        lose("the server does not keep to the protocol");
+        co_return;
+      }
+    }
+  }
+
+  void bury() {
+    buries_ = false;
+    const auto dead = std::move(graves_);
+    graves_.clear();
+  }
+
+  // ── Time ───────────────────────────────────────────────────────────────────
+  // One timer for all calls. It goes on for one round after the last, so that a call after the other needs no other.
+
+  void start_timer() {
+    if (config_.timeout_ms == 0 || watch_) return;
+    watch_ = std::make_shared<Watch>(this);
+    set_timer(std::chrono::milliseconds(config_.timeout_ms));
+  }
+  void set_timer(std::chrono::nanoseconds t) {
+    auto r = reactor_->register_timer(t, [w = watch_](int) {
+      if (w->connection != nullptr) w->connection->look_at_the_clock();
+    });
+    if (!r) watch_.reset();
+  }
+  void look_at_the_clock() {
+    const auto limit = std::chrono::milliseconds(config_.timeout_ms);
+    if (slots_.empty() || state_ != State::Up) {
+      watch_.reset();
+      return;
+    }
+    const auto since = slots_.front().since;
+    if (since == Clock::time_point::max()) return set_timer(limit);
+    const auto left = since + limit - Clock::now();
+    if (left.count() > 0) return set_timer(left);
+    watch_.reset();
+    has_sent_ = true;
+    lose("no answer in time", true);
+  }
+
+  RedisConfig config_;
+  Reactor *reactor_ = nullptr;
+  State state_ = State::Down;
+  Session session_ = Session::None;
+  bool is_session_sent_ = false;
+  bool is_queued_ = false;  ///< `flush_` is.
+  bool is_writing_ = false; ///< The socket is full: `write()` goes on.
+  bool has_sent_ = false;   ///< Something of what is in `slots_`.
+  bool buries_ = false;
+  int retries_ = 0; ///< New connections that broke before anything was sent.
+  std::string out_; ///< Commands not handed to the system.
+  qbuem::detail::RingQueue<Slot> slots_;
+  uint64_t answered_ = 0; ///< The number of the first slot.
+  Clock::time_point now_;
+  WirePtr wire_;
+  std::coroutine_handle<> idle_; ///< The reader, when there is nothing to read.
+  Task<void> connecting_ = Task<void>(nullptr);
+  std::vector<WirePtr> graves_;
+  std::shared_ptr<Watch> watch_;
+  std::shared_ptr<std::string> message_ = std::make_shared<std::string>();
+  Later<&RedisConnection::flush_now> flush_{this};
+  Later<&RedisConnection::bury> bury_{this};
 };
 
-// ── RedisClient implementation ────────────────────────────────────────────────
+CallBase::CallBase(CallBase &&o) noexcept
+    : value_(std::move(o.value_)), connection_(std::exchange(o.connection_, nullptr)), message_(std::move(o.message_)), error_(o.error_),
+      first_(o.first_), count_(o.count_), is_here_(o.is_here_) {
+  run_ = [](Reactor::Soon *s) { static_cast<CallBase *>(s)->go_on(); };
+  if (connection_ != nullptr) connection_->replace(*this, this);
+}
 
-RedisClient::RedisClient(std::unique_ptr<RedisClientImpl> impl)
-    : impl_(std::move(impl)) {}
+void CallBase::give_up() noexcept {
+  if (connection_ != nullptr) connection_->replace(*this, nullptr);
+  if (reactor_ != nullptr) reactor_->cancel_soon(this);
+}
 
+Result<void> CallBase::result() {
+  if (!error_) return {};
+  if (message_) *message_ = value_.take_string();
+  return std::unexpected(error_);
+}
+
+} // namespace detail
+
+// ── RedisClient ──────────────────────────────────────────────────────────────────────────────────
+
+RedisClient::RedisClient(RedisConfig config) : connection_(std::make_unique<detail::RedisConnection>(std::move(config))) {}
 RedisClient::~RedisClient() = default;
 
-RedisClient::RedisClient(RedisClient&&) noexcept = default;
-RedisClient& RedisClient::operator=(RedisClient&&) noexcept = default;
-
-Task<Result<std::unique_ptr<RedisClient>>>
-RedisClient::connect(std::string_view dsn) {
-    const auto parsed = parse_dsn(dsn);
-
-    const int fd = connect_tcp(parsed);
-    if (fd < 0)
-        co_return unexpected(db_error(DbError::ConnectionFailed));
-
-    // wait for async connect to complete
-    RedisConnectAwaiter conn_aw{fd};
-    if (!conn_aw.await_ready()) {
-        if (!co_await conn_aw) {
-            ::close(fd);
-            co_return unexpected(db_error(DbError::ConnectionFailed));
-        }
-    }
-
-    auto impl = std::make_unique<RedisClientImpl>(fd, parsed);
-    auto client = std::make_unique<RedisClient>(std::move(impl));
-
-    // AUTH (when a password is set)
-    if (!parsed.password.empty()) {
-        std::vector<std::string> auth_args;
-        if (!parsed.username.empty()) {
-            auth_args = {"AUTH", parsed.username, parsed.password};
-        } else {
-            auth_args = {"AUTH", parsed.password};
-        }
-        auto res = co_await client->impl_->send(std::move(auth_args));
-        if (!res || !(*res).is_ok())
-            co_return unexpected(db_error(DbError::ConnectionFailed));
-    }
-
-    // SELECT db
-    if (parsed.db > 0) {
-        auto res = co_await client->impl_->send({"SELECT", std::to_string(parsed.db)});
-        if (!res)
-            co_return unexpected(res.error());
-    }
-
-    co_return client;
+Task<Result<std::unique_ptr<RedisClient>>> RedisClient::connect(std::string_view dsn) {
+  auto c = RedisConfig::from(dsn); // now, while there is a dsn
+  if (!c) return [](std::error_code e) -> Task<Result<std::unique_ptr<RedisClient>>> { co_return std::unexpected(e); }(c.error());
+  return connect(std::move(*c));
+}
+Task<Result<std::unique_ptr<RedisClient>>> RedisClient::connect(RedisConfig config) {
+  auto client = std::make_unique<RedisClient>(std::move(config));
+  if (const auto r = co_await client->connection_->connect(); !r) co_return std::unexpected(r.error());
+  co_return client;
 }
 
-// ── Helper macro shorthands ───────────────────────────────────────────────────
+std::string *RedisClient::begin(detail::CallBase &c, std::string_view name) { return connection_->begin(c, name); }
+void RedisClient::sent(detail::CallBase &c, std::chrono::milliseconds longer) { connection_->sent(c, 1, longer); }
+void RedisClient::rest() noexcept { connection_->rest(); }
+std::string_view RedisClient::error_message() const noexcept { return connection_->message(); }
+bool RedisClient::is_connected() const noexcept { return connection_->is_up(); }
 
-#define RC_SEND(...) co_await impl_->send({__VA_ARGS__})
-#define RC_CHECK(r)  if (!(r)) co_return unexpected((r).error())
-
-// ── Command implementations ───────────────────────────────────────────────────
-
-Task<Result<RedisValue>> RedisClient::ping() {
-    auto r = RC_SEND("PING");
-    RC_CHECK(r);
-    co_return *r;
+Call<RedisValue> RedisClient::command(const std::vector<std::string> &args) {
+  if (!args.empty()) return call<RedisValue>(args.front(), std::span(args).subspan(1));
+  return call<RedisValue>("QUIT"); // which is refused, like this
 }
 
-Task<Result<RedisValue>> RedisClient::get(std::string_view key) {
-    auto r = RC_SEND("GET", std::string(key));
-    RC_CHECK(r);
-    co_return *r;
+Call<bool> RedisClient::set(std::string_view key, std::string_view value, const SetOptions &options) {
+  std::vector<std::string> more;
+  if (options.ttl.count() > 0) more = {"PX", std::to_string(options.ttl.count())};
+  if (options.keep_ttl) more.emplace_back("KEEPTTL");
+  if (options.only_if_new) more.emplace_back("NX");
+  if (options.only_if_there) more.emplace_back("XX");
+  return call<bool>("SET", key, value, more);
 }
 
-Task<Result<RedisValue>> RedisClient::set(std::string_view key,
-                                           std::string_view value,
-                                           std::optional<int64_t> ttl_sec) {
-    std::vector<std::string> args = {"SET", std::string(key), std::string(value)};
-    if (ttl_sec) {
-        args.push_back("EX");
-        args.push_back(std::to_string(*ttl_sec));
-    }
-    auto r = co_await impl_->send(std::move(args));
-    RC_CHECK(r);
-    co_return *r;
+void RedisClient::watch_or_multi() { connection_->open_session(); }
+
+Call<void> RedisClient::unwatch() {
+  Call<void> c;
+  if (!connection_->end_session(c)) return c;
+  return call<void>("UNWATCH");
+}
+Call<void> RedisClient::multi() {
+  watch_or_multi();
+  return call<void>("MULTI");
+}
+Call<void> RedisClient::discard() {
+  Call<void> c;
+  if (!connection_->end_session(c)) return c;
+  return call<void>("DISCARD");
+}
+Call<std::vector<RedisValue>> RedisClient::exec() { return run({}, 0); }
+
+Call<std::vector<RedisValue>> RedisClient::transaction(const RedisCommands &commands) { return run(commands.text_, commands.size_ + 1); }
+Call<std::vector<RedisValue>> RedisClient::transaction(const std::vector<std::vector<std::string>> &commands) {
+  RedisCommands all;
+  for (const auto &c : commands)
+    if (!c.empty()) all.add(c.front(), std::span(c).subspan(1));
+  return transaction(all);
 }
 
-Task<Result<bool>> RedisClient::setnx(std::string_view key, std::string_view value) {
-    auto r = RC_SEND("SETNX", std::string(key), std::string(value));
-    RC_CHECK(r);
-    co_return (*r).as_int() == 1;
+/// @param n Answers before that of EXEC. 0: MULTI and the commands have been sent already.
+Call<std::vector<RedisValue>> RedisClient::run(std::string_view commands, uint32_t n) {
+  Call<std::vector<RedisValue>> c;
+  if (!connection_->end_session(c)) return c;
+  std::string *out = connection_->begin(c, "EXEC");
+  if (out == nullptr) return c;
+  const size_t size = out->size();
+  try {
+    if (n != 0) detail::put_command(*out, "MULTI");
+    out->append(commands);
+    detail::put_command(*out, "EXEC");
+    connection_->sent(c, n + 1, std::chrono::milliseconds(0), true);
+  } catch (...) {
+    out->resize(size);
+    throw;
+  }
+  return c;
 }
 
-Task<Result<int64_t>> RedisClient::del(std::string_view key) {
-    auto r = RC_SEND("DEL", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
+// ── RedisPool ────────────────────────────────────────────────────────────────────────────────────
 
-Task<Result<bool>> RedisClient::exists(std::string_view key) {
-    auto r = RC_SEND("EXISTS", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int() > 0;
-}
+struct PooledRedisConnection::Shared {
+  explicit Shared(size_t n) : size(n), idle(n) {}
+  size_t size;
+  std::atomic<size_t> given_out{0};
+  AsyncChannel<std::unique_ptr<RedisClient>> idle;
+};
 
-Task<Result<bool>> RedisClient::expire(std::string_view key, int64_t seconds) {
-    auto r = RC_SEND("EXPIRE", std::string(key), std::to_string(seconds));
-    RC_CHECK(r);
-    co_return (*r).as_int() == 1;
-}
-
-Task<Result<int64_t>> RedisClient::ttl(std::string_view key) {
-    auto r = RC_SEND("TTL", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::incr(std::string_view key) {
-    auto r = RC_SEND("INCR", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::incrby(std::string_view key, int64_t delta) {
-    auto r = RC_SEND("INCRBY", std::string(key), std::to_string(delta));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::decr(std::string_view key) {
-    auto r = RC_SEND("DECR", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::decrby(std::string_view key, int64_t delta) {
-    auto r = RC_SEND("DECRBY", std::string(key), std::to_string(delta));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<std::vector<std::optional<std::string>>>>
-RedisClient::mget(std::vector<std::string> keys) {
-    std::vector<std::string> args = {"MGET"};
-    for (auto& k : keys) args.push_back(std::move(k));
-    auto r = co_await impl_->send(std::move(args));
-    RC_CHECK(r);
-    std::vector<std::optional<std::string>> result;
-    for (auto& v : (*r).as_array()) {
-        if (v.is_null()) result.push_back(std::nullopt);
-        else             result.push_back(v.str);
-    }
-    co_return result;
-}
-
-// ── Hash commands ────────────────────────────────────────────────────────────
-
-Task<Result<std::optional<std::string>>>
-RedisClient::hget(std::string_view key, std::string_view field) {
-    auto r = RC_SEND("HGET", std::string(key), std::string(field));
-    RC_CHECK(r);
-    if ((*r).is_null()) co_return std::nullopt;
-    co_return (*r).str;
-}
-
-Task<Result<bool>>
-RedisClient::hset(std::string_view key, std::string_view field, std::string_view value) {
-    auto r = RC_SEND("HSET", std::string(key), std::string(field), std::string(value));
-    RC_CHECK(r);
-    co_return true;
-}
-
-Task<Result<bool>>
-RedisClient::hsetnx(std::string_view key, std::string_view field, std::string_view value) {
-    auto r = RC_SEND("HSETNX", std::string(key), std::string(field), std::string(value));
-    RC_CHECK(r);
-    co_return (*r).as_int() == 1;
-}
-
-Task<Result<int64_t>>
-RedisClient::hdel(std::string_view key, std::string_view field) {
-    auto r = RC_SEND("HDEL", std::string(key), std::string(field));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<bool>>
-RedisClient::hexists(std::string_view key, std::string_view field) {
-    auto r = RC_SEND("HEXISTS", std::string(key), std::string(field));
-    RC_CHECK(r);
-    co_return (*r).as_int() == 1;
-}
-
-Task<Result<std::vector<std::pair<std::string, std::string>>>>
-RedisClient::hgetall(std::string_view key) {
-    auto r = RC_SEND("HGETALL", std::string(key));
-    RC_CHECK(r);
-    std::vector<std::pair<std::string, std::string>> result;
-    const auto& arr = (*r).as_array();
-    for (std::size_t i = 0; i + 1 < arr.size(); i += 2)
-        result.emplace_back(arr[i].str, arr[i + 1].str);
-    co_return result;
-}
-
-Task<Result<int64_t>> RedisClient::hlen(std::string_view key) {
-    auto r = RC_SEND("HLEN", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-// ── List commands ────────────────────────────────────────────────────────────
-
-Task<Result<int64_t>> RedisClient::lpush(std::string_view key, std::string_view value) {
-    auto r = RC_SEND("LPUSH", std::string(key), std::string(value));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::rpush(std::string_view key, std::string_view value) {
-    auto r = RC_SEND("RPUSH", std::string(key), std::string(value));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<std::optional<std::string>>> RedisClient::lpop(std::string_view key) {
-    auto r = RC_SEND("LPOP", std::string(key));
-    RC_CHECK(r);
-    if ((*r).is_null()) co_return std::nullopt;
-    co_return (*r).str;
-}
-
-Task<Result<std::optional<std::string>>> RedisClient::rpop(std::string_view key) {
-    auto r = RC_SEND("RPOP", std::string(key));
-    RC_CHECK(r);
-    if ((*r).is_null()) co_return std::nullopt;
-    co_return (*r).str;
-}
-
-Task<Result<std::vector<std::string>>>
-RedisClient::lrange(std::string_view key, int64_t start, int64_t stop) {
-    auto r = RC_SEND("LRANGE", std::string(key),
-                      std::to_string(start), std::to_string(stop));
-    RC_CHECK(r);
-    std::vector<std::string> result;
-    for (auto& v : (*r).as_array()) result.push_back(v.str);
-    co_return result;
-}
-
-Task<Result<int64_t>> RedisClient::llen(std::string_view key) {
-    auto r = RC_SEND("LLEN", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-// ── Set commands ─────────────────────────────────────────────────────────────
-
-Task<Result<int64_t>> RedisClient::sadd(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("SADD", std::string(key), std::string(member));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::srem(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("SREM", std::string(key), std::string(member));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<std::vector<std::string>>> RedisClient::smembers(std::string_view key) {
-    auto r = RC_SEND("SMEMBERS", std::string(key));
-    RC_CHECK(r);
-    std::vector<std::string> result;
-    for (auto& v : (*r).as_array()) result.push_back(v.str);
-    co_return result;
-}
-
-Task<Result<int64_t>> RedisClient::scard(std::string_view key) {
-    auto r = RC_SEND("SCARD", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<bool>> RedisClient::sismember(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("SISMEMBER", std::string(key), std::string(member));
-    RC_CHECK(r);
-    co_return (*r).as_int() == 1;
-}
-
-// ── Sorted set commands ───────────────────────────────────────────────────────
-
-Task<Result<int64_t>>
-RedisClient::zadd(std::string_view key, double score, std::string_view member) {
-    auto r = RC_SEND("ZADD", std::string(key), std::to_string(score), std::string(member));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<int64_t>> RedisClient::zrem(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("ZREM", std::string(key), std::string(member));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<std::vector<std::string>>>
-RedisClient::zrange(std::string_view key, int64_t start, int64_t stop) {
-    auto r = RC_SEND("ZRANGE", std::string(key),
-                      std::to_string(start), std::to_string(stop));
-    RC_CHECK(r);
-    std::vector<std::string> result;
-    for (auto& v : (*r).as_array()) result.push_back(v.str);
-    co_return result;
-}
-
-Task<Result<std::optional<double>>>
-RedisClient::zscore(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("ZSCORE", std::string(key), std::string(member));
-    RC_CHECK(r);
-    if ((*r).is_null()) co_return std::nullopt;
-    try {
-        co_return std::stod((*r).str);
-    } catch (...) {
-        co_return std::nullopt;
-    }
-}
-
-Task<Result<int64_t>> RedisClient::zcard(std::string_view key) {
-    auto r = RC_SEND("ZCARD", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).as_int();
-}
-
-Task<Result<std::optional<int64_t>>>
-RedisClient::zrank(std::string_view key, std::string_view member) {
-    auto r = RC_SEND("ZRANK", std::string(key), std::string(member));
-    RC_CHECK(r);
-    if ((*r).is_null()) co_return std::nullopt;
-    co_return (*r).as_int();
-}
-
-// ── Miscellaneous commands ────────────────────────────────────────────────────
-
-Task<Result<std::string>> RedisClient::type(std::string_view key) {
-    auto r = RC_SEND("TYPE", std::string(key));
-    RC_CHECK(r);
-    co_return (*r).str;
-}
-
-Task<Result<std::vector<std::string>>> RedisClient::keys(std::string_view pattern) {
-    auto r = RC_SEND("KEYS", std::string(pattern));
-    RC_CHECK(r);
-    std::vector<std::string> result;
-    for (auto& v : (*r).as_array()) result.push_back(v.str);
-    co_return result;
-}
-
-Task<Result<RedisValue>> RedisClient::info() {
-    auto r = RC_SEND("INFO");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::flushdb() {
-    auto r = RC_SEND("FLUSHDB");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::command(std::vector<std::string> args) {
-    auto r = co_await impl_->send(std::move(args));
-    RC_CHECK(r);
-    co_return *r;
-}
-
-// ── Transactions (MULTI / EXEC) ───────────────────────────────────────────────
-
-Task<Result<RedisValue>> RedisClient::multi() {
-    auto r = RC_SEND("MULTI");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::exec() {
-    auto r = RC_SEND("EXEC");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::discard() {
-    auto r = RC_SEND("DISCARD");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::watch(std::vector<std::string> keys) {
-    std::vector<std::string> args;
-    args.reserve(keys.size() + 1);
-    args.emplace_back("WATCH");
-    for (auto& k : keys) args.push_back(std::move(k));
-    auto r = co_await impl_->send(std::move(args));
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>> RedisClient::unwatch() {
-    auto r = RC_SEND("UNWATCH");
-    RC_CHECK(r);
-    co_return *r;
-}
-
-Task<Result<RedisValue>>
-RedisClient::transaction(std::vector<std::vector<std::string>> commands) {
-    auto begin = co_await impl_->send({"MULTI"});
-    RC_CHECK(begin);
-    if (!begin->is_ok())
-        co_return unexpected(db_error(DbError::TransactionFailed));
-
-    // Queue each command (the server replies "QUEUED" for each).
-    for (auto& cmd : commands) {
-        auto q = co_await impl_->send(cmd);
-        if (!q) {
-            // A command rejected at queue time (e.g. bad arity) aborts the block;
-            // DISCARD to leave the connection in a clean state, then surface it.
-            co_await impl_->send({"DISCARD"});
-            co_return unexpected(q.error());
-        }
-    }
-
-    // EXEC runs the queued commands atomically and returns an Array of results.
-    auto result = co_await impl_->send({"EXEC"});
-    RC_CHECK(result);
-    co_return *result;
-}
-
-#undef RC_SEND
-#undef RC_CHECK
-
-// ── RedisPool ─────────────────────────────────────────────────────────────────
-
+PooledRedisConnection::PooledRedisConnection(std::unique_ptr<RedisClient> c, std::shared_ptr<Shared> s) noexcept
+    : client_(std::move(c)), shared_(std::move(s)) {}
 PooledRedisConnection::~PooledRedisConnection() {
-    if (client_ && pool_) pool_->release(std::move(client_));
+  if (!client_) return;
+  client_->rest();
+  shared_->given_out.fetch_sub(1, std::memory_order_relaxed);
+  shared_->idle.try_send(std::move(client_)); // there is room for all of them
+}
+PooledRedisConnection &PooledRedisConnection::operator=(PooledRedisConnection &&o) noexcept {
+  if (this != &o) {
+    const PooledRedisConnection old(std::move(client_), std::move(shared_));
+    client_ = std::move(o.client_);
+    shared_ = std::move(o.shared_);
+  }
+  return *this;
 }
 
-Task<Result<std::unique_ptr<RedisPool>>>
-RedisPool::create(std::string_view dsn, std::size_t size) {
-    const std::size_t target = size > 0 ? size : 4;
-    auto pool = std::unique_ptr<RedisPool>(new RedisPool(std::string(dsn), target));
-    for (std::size_t i = 0; i < target; ++i) {
-        auto cr = co_await RedisClient::connect(dsn);
-        if (!cr) {
-            if (i == 0) co_return unexpected(cr.error()); // cannot connect at all
-            break;                                        // accept a partial pool
-        }
-        pool->idle_.push_back(std::move(*cr));
-        ++pool->total_;
+Task<Result<std::unique_ptr<RedisPool>>> RedisPool::create(std::string_view dsn, size_t size) {
+  auto c = RedisConfig::from(dsn);
+  if (!c) return [](std::error_code e) -> Task<Result<std::unique_ptr<RedisPool>>> { co_return std::unexpected(e); }(c.error());
+  return create(std::move(*c), size);
+}
+Task<Result<std::unique_ptr<RedisPool>>> RedisPool::create(RedisConfig config, size_t size) {
+  size = std::max<size_t>(size, 1);
+  auto first = co_await RedisClient::connect(config);
+  if (!first) co_return std::unexpected(first.error());
+  (*first)->rest();
+  auto shared = std::make_shared<Shared>(size);
+  shared->idle.try_send(std::move(*first));
+  for (size_t i = 1; i < size; ++i) shared->idle.try_send(std::make_unique<RedisClient>(config));
+  co_return std::unique_ptr<RedisPool>(new RedisPool(std::move(shared))); // NOLINT(cppcoreguidelines-owning-memory)
+}
+
+Task<Result<PooledRedisConnection>> RedisPool::acquire(std::chrono::milliseconds patience) {
+  const auto shared = shared_; // the pool may go away meanwhile
+  auto c = shared->idle.try_recv();
+  if (!c) c = co_await shared->idle.recv_until(Clock::now() + patience);
+  if (!c) co_return std::unexpected(std::make_error_code(std::errc::timed_out));
+  shared->given_out.fetch_add(1, std::memory_order_relaxed);
+  co_return PooledRedisConnection(std::move(*c), shared);
+}
+size_t RedisPool::max_size() const noexcept { return shared_->size; }
+size_t RedisPool::idle_count() const noexcept { return shared_->size - shared_->given_out.load(std::memory_order_relaxed); }
+
+// ── RedisSubscriber ──────────────────────────────────────────────────────────────────────────────
+
+struct RedisSubscriber::Impl {
+  explicit Impl(RedisConfig c) : config(std::move(c)) {}
+  RedisConfig config;
+  std::vector<std::string> channels;
+  std::vector<std::string> patterns;
+  detail::WirePtr wire;
+  std::string_view data; ///< Read and not parsed, in the buffer of the wire.
+  std::string out;
+  bool is_writing = false;
+  bool is_broken = false;
+  std::string message;
+  std::vector<RedisValue> early; ///< Messages that came while `connect()` waited for something else.
+
+  Result<void> broken(std::string why) {
+    message = std::move(why);
+    data = {};
+    // A write of another coroutine may be under way on it.
+    if (is_writing) ::shutdown(wire->fd(), SHUT_RDWR);
+    else wire.reset();
+    is_broken = true;
+    return std::unexpected(db_error(DbError::ConnectionLost));
+  }
+
+  Task<Result<void>> open() {
+    auto w = co_await detail::open_in_time(config);
+    if (!w) {
+      message = db::last_connect_error();
+      co_return std::unexpected(w.error());
     }
-    co_return pool;
-}
-
-Task<Result<PooledRedisConnection>> RedisPool::acquire() {
-    {
-        std::lock_guard lock{mutex_};
-        if (!idle_.empty()) {
-            auto client = std::move(idle_.back());
-            idle_.pop_back();
-            co_return PooledRedisConnection{std::move(client), this};
-        }
-        if (total_ >= max_size_)
-            co_return unexpected(db_error(DbError::PoolExhausted));
-        ++total_; // reserve the slot before the (async) connect, released on failure
+    wire = std::move(*w);
+    is_broken = false;
+    out.clear();
+    if (!channels.empty()) detail::put_command(out, "SUBSCRIBE", channels);
+    if (!patterns.empty()) detail::put_command(out, "PSUBSCRIBE", patterns);
+    co_return co_await flush();
+  }
+  Task<Result<void>> flush() {
+    if (!wire || is_broken || is_writing) co_return Result<void>{}; // next() will, or whoever writes
+    is_writing = true;
+    std::string now;
+    Result<void> r;
+    while (r && !out.empty()) {
+      now.clear();
+      now.swap(out);
+      r = co_await wire->send_all(now);
     }
+    is_writing = false;
+    if (!r) co_return broken(r.error().message());
+    co_return r;
+  }
+  template <typename... A>
+  Task<Result<void>> send(std::string_view name, const A &...args) {
+    detail::put_command(out, name, args...);
+    return flush();
+  }
 
-    auto cr = co_await RedisClient::connect(dsn_);
-    if (!cr) {
-        std::lock_guard lock{mutex_};
-        --total_;
-        co_return unexpected(cr.error());
+  /// The next thing that the server says.
+  Task<Result<RedisValue>> hear() {
+    bool has_asked = false;
+    while (true) {
+      const auto got = wire->parser.parse(data);
+      if (got == RespParser::Got::Answer) co_return wire->parser.take();
+      if (got == RespParser::Got::Garbage) co_return std::unexpected(broken("the server does not keep to the protocol").error());
+      const auto room = wire->room();
+      const auto bytes = std::as_writable_bytes(room);
+      const auto limit = std::chrono::milliseconds(config.timeout_ms == 0 ? 1U << 30U : config.timeout_ms);
+      Result<size_t> n;
+      if (wire->other != nullptr) n = co_await with_timeout(wire->other->read(bytes), limit);
+      else n = co_await with_timeout(wire->tcp.read(bytes), limit);
+      if (!n && n.error() == std::errc::timed_out && config.timeout_ms != 0 && !has_asked) {
+        has_asked = true;
+        if (const auto r = co_await send("PING"); !r) co_return std::unexpected(r.error());
+        continue;
+      }
+      if (!n || *n == 0) co_return std::unexpected(broken(n ? "the server has closed the connection" : n.error().message()).error());
+      has_asked = false;
+      data = wire->took(room, *n);
     }
-    co_return PooledRedisConnection{std::move(*cr), this};
+  }
+};
+
+RedisSubscriber::RedisSubscriber(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+RedisSubscriber::~RedisSubscriber() = default;
+std::string_view RedisSubscriber::error_message() const noexcept { return impl_->message; }
+
+Task<Result<std::unique_ptr<RedisSubscriber>>> RedisSubscriber::connect(std::string_view dsn, std::vector<std::string> channels,
+                                                                         std::vector<std::string> patterns) {
+  auto c = RedisConfig::from(dsn);
+  if (!c) return [](std::error_code e) -> Task<Result<std::unique_ptr<RedisSubscriber>>> { co_return std::unexpected(e); }(c.error());
+  return connect(std::move(*c), std::move(channels), std::move(patterns));
+}
+Task<Result<std::unique_ptr<RedisSubscriber>>> RedisSubscriber::connect(RedisConfig config, std::vector<std::string> channels,
+                                                                         std::vector<std::string> patterns) {
+  auto impl = std::make_unique<Impl>(std::move(config));
+  impl->channels = std::move(channels);
+  impl->patterns = std::move(patterns);
+  if (const auto r = co_await impl->open(); !r) co_return std::unexpected(r.error());
+  // Each channel is confirmed. What is published on the first ones meanwhile comes in between.
+  for (size_t missing = impl->channels.size() + impl->patterns.size(); missing != 0;) {
+    auto v = co_await impl->hear();
+    if (!v) co_return std::unexpected(v.error());
+    if (v->is_error()) {
+      db::detail::connect_error() = v->as_string();
+      co_return std::unexpected(detail::error_of(v->as_string()));
+    }
+    const auto a = v->as_array();
+    if (!a.empty() && a[0].as_string().ends_with("subscribe")) --missing;
+    else impl->early.push_back(std::move(*v));
+  }
+  co_return std::unique_ptr<RedisSubscriber>(new RedisSubscriber(std::move(impl))); // NOLINT(cppcoreguidelines-owning-memory)
 }
 
-void RedisPool::release(std::unique_ptr<RedisClient> client) noexcept {
-    if (!client) return;
-    std::lock_guard lock{mutex_};
-    idle_.push_back(std::move(client));
+Task<Result<void>> RedisSubscriber::subscribe(std::string channel) {
+  if (std::ranges::find(impl_->channels, channel) == impl_->channels.end()) impl_->channels.push_back(channel);
+  co_return co_await impl_->send("SUBSCRIBE", channel);
+}
+Task<Result<void>> RedisSubscriber::unsubscribe(std::string channel) {
+  std::erase(impl_->channels, channel);
+  co_return co_await impl_->send("UNSUBSCRIBE", channel);
+}
+Task<Result<void>> RedisSubscriber::psubscribe(std::string pattern) {
+  if (std::ranges::find(impl_->patterns, pattern) == impl_->patterns.end()) impl_->patterns.push_back(pattern);
+  co_return co_await impl_->send("PSUBSCRIBE", pattern);
+}
+Task<Result<void>> RedisSubscriber::punsubscribe(std::string pattern) {
+  std::erase(impl_->patterns, pattern);
+  co_return co_await impl_->send("PUNSUBSCRIBE", pattern);
 }
 
-std::size_t RedisPool::idle_count() const noexcept {
-    std::lock_guard lock{mutex_};
-    return idle_.size();
+Task<Result<RedisMessage>> RedisSubscriber::next() {
+  Impl &i = *impl_;
+  while (true) {
+    RedisValue v;
+    if (!i.early.empty()) {
+      v = std::move(i.early.front());
+      i.early.erase(i.early.begin());
+    } else {
+      if (!i.wire || i.is_broken) {
+        while (i.is_writing) co_await sleep(1); // on the old one
+        if (const auto r = co_await i.open(); !r) co_return std::unexpected(r.error());
+      }
+      auto heard = co_await i.hear();
+      if (!heard) co_return std::unexpected(heard.error());
+      v = std::move(*heard);
+    }
+    if (v.is_error()) {
+      i.message = v.as_string();
+      co_return std::unexpected(detail::error_of(i.message));
+    }
+    auto a = v.take_array();
+    if (a.size() == 3 && a[0].as_string() == "message")
+      co_return RedisMessage{.channel = a[1].take_string(), .payload = a[2].take_string(), .pattern = {}};
+    if (a.size() == 4 && a[0].as_string() == "pmessage")
+      co_return RedisMessage{.channel = a[2].take_string(), .payload = a[3].take_string(), .pattern = a[1].take_string()};
+  }
 }
 
-std::size_t RedisPool::size() const noexcept {
-    std::lock_guard lock{mutex_};
-    return total_;
-}
-
-} // namespace qbuem_routine::redis
+} // namespace qbuem::redis

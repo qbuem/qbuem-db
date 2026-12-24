@@ -21,7 +21,7 @@ using namespace std::chrono_literals;
 /// A dispatcher in the background, and `run()` to have it do something to the end.
 class Loop {
 public:
-  explicit Loop(size_t threads = 1) : dispatcher(threads), thread_([this] { dispatcher.run(); }) {}
+  explicit Loop(size_t threads = 1) : dispatcher(threads, kind()), thread_([this] { dispatcher.run(); }) {}
   Loop(const Loop &) = delete;
   Loop &operator=(const Loop &) = delete;
   ~Loop() {
@@ -48,6 +48,14 @@ public:
   Dispatcher dispatcher;
 
 private:
+  /// QBUEM_TEST_REACTOR=io_uring. Not to be had: then nothing was tested.
+  static ReactorKind kind() {
+    const char *wanted = std::getenv("QBUEM_TEST_REACTOR");
+    if (wanted == nullptr) return ReactorKind::Default;
+    const auto k = std::string_view(wanted) == "io_uring" ? ReactorKind::IoUring : ReactorKind::Default;
+    EXPECT_EQ(make_reactor(k)->name(), wanted);
+    return k;
+  }
   std::thread thread_;
 };
 

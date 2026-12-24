@@ -30,6 +30,7 @@ include(GNUInstallDirs)
 # ── Options ──────────────────────────────────────────────────────────────────
 # A driver that is ON needs its library on the system. Nothing is downloaded and built for it.
 option(QBUEM_DB_POSTGRESQL  "PostgreSQL, needs libpq 14 or later" ON)
+option(QBUEM_DB_REDIS       "Redis" ON)
 option(QBUEM_DB_BUILD_TESTS "Build the tests"          ${QBUEM_DB_TOP_LEVEL})
 option(QBUEM_DB_BUILD_BENCH "Build the benchmarks"     ${QBUEM_DB_TOP_LEVEL})
 option(QBUEM_DB_INSTALL     "Generate install rules"   ${QBUEM_DB_TOP_LEVEL})
@@ -93,6 +94,14 @@ qbuem_db_module(migration)
 if(QBUEM_DB_POSTGRESQL)
     find_package(PostgreSQL 14 REQUIRED COMPONENTS)
     qbuem_db_module(postgresql_driver SOURCES src/postgresql_driver.cpp PRIVATE_DEPS PostgreSQL::PostgreSQL)
+endif()
+
+if(QBUEM_DB_REDIS)
+    qbuem_db_module(redis_client SOURCES src/redis_client.cpp DEPS qbuem-stack::channel qbuem-stack::transport)
+    if(TARGET qbuem-stack::tls) # exists if OpenSSL was found
+        target_link_libraries(qbuem_db_redis_client PRIVATE qbuem-stack::tls)
+        target_compile_definitions(qbuem_db_redis_client PRIVATE QBUEM_DB_HAS_TLS)
+    endif()
 endif()
 
 # ── Tests and benchmarks ─────────────────────────────────────────────────────

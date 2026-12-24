@@ -468,8 +468,9 @@ TEST_F(PostgreSql, ManyThreads) {
   many.run([&]() -> Task<void> {
     auto p = co_await driver->pool(dsn, {.min_size = 2, .max_size = 6});
     EXPECT_TRUE(p) << last_connect_error();
-    pool = std::move(*p);
+    if (p) pool = std::move(*p);
   });
+  ASSERT_NE(pool, nullptr);
   std::atomic<int> left{32};
   static const auto work = [](IConnectionPool &p, std::atomic<int> &l, int id) -> Task<void> {
     for (int i = 0; i < 100; ++i) {
