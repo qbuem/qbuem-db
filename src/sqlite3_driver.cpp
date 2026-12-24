@@ -12,6 +12,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -168,7 +170,9 @@ struct Prepared {
   std::shared_ptr<const Names> names;
   bool is_read = false;          ///< SELECT and the like.
   bool is_insert = false;        ///< Anything that begins like one: it may give an id.
-  bool is_simple_insert = false; ///< With VALUES: does a small amount of work.
+  /// Whether it does a small amount of work, whatever the values and the tables: see does_little().
+  enum class Little : uint8_t { Unknown, No, Yes } little = Little::Unknown;
+  int little_since = 0;          ///< So often SQLite had prepared it again when that was found out.
   bool is_in_use = false;        ///< Not all of its rows have been read.
   uint8_t slow = 0;              ///< So many times it goes to another thread directly.
 };
@@ -544,9 +548,71 @@ std::string first_word(std::string_view s) {
   }
   return word;
 }
-bool contains_select(std::string_view s) {
-  constexpr std::string_view kWord = "select";
-  return !std::ranges::search(s, kWord, [](char a, char b) { return (a | 0x20) == b; }).empty();
+
+/**
+ * Whether a statement that writes has no loop, going by the program that SQLite has made of it.
+ * What it knows is a list of instructions, so that anything new is taken for a lot of work.
+ * There is no Program among them, which are triggers, and no Function: randomblob() can take long.
+ */
+bool does_little(const Session &s, const Prepared &p) {
+  static constexpr auto kKnown = [] {
+    auto a = std::to_array<std::string_view>(
+        {"Add", "AddImm", "Affinity", "And", "BeginSubrtn", "BitAnd", "BitNot", "BitOr", "Blob", "Cast", "Close", "Column", "Concat", "Copy", "DeferredSeek", "Delete", "Divide",
+         "EndCoroutine", "Eq", "Explain", "FinishSeek", "FkCheck", "FkCounter", "FkIfZero", "Found", "Ge", "Goto", "Gt", "Halt", "HaltIfNull", "IdxDelete", "IdxGE", "IdxGT",
+         "IdxInsert", "IdxLE", "IdxLT", "IdxRowid", "If", "IfNot", "IfNullRow", "Init", "InitCoroutine", "Insert", "Int64", "IntCopy", "Integer", "IsNull", "IsTrue",
+         "IsType", "Le", "Lt", "MakeRecord", "MemMax", "MustBeInt", "Multiply", "Ne", "NewRowid", "Next", "NoConflict", "Noop", "Not", "NotExists", "NotFound",
+         "NotNull", "Null", "NullRow", "Once", "OpenEphemeral", "OpenRead", "OpenWrite", "Or", "Real", "RealAffinity", "Remainder", "ReopenIdx", "ReleaseReg",
+         "ResultRow", "Return", "Rewind", "Rowid", "SCopy", "SeekGE", "SeekGT", "SeekLE", "SeekLT", "SeekRowid", "ShiftLeft", "ShiftRight", "SoftNull", "String", "String8",
+         "Subtract", "Transaction", "TypeCheck", "Variable", "Yield", "ZeroOrNull"});
+    std::ranges::sort(a);
+    return a;
+  }();
+  sqlite3_stmt *program = nullptr;
+  const std::string sql = "EXPLAIN " + p.sql;
+  if (sqlite3_prepare_v3(s.db, sql.c_str(), static_cast<int>(sql.size() + 1), 0, &program, nullptr) != SQLITE_OK) {
+    (void)sqlite3_finalize(program);
+    return false;
+  }
+  std::map<int, int> tables; // of the cursors: the first page, 0 for what is made for this statement
+  struct Loop {
+    int from;
+    int to;
+    int cursor;
+  };
+  std::vector<Loop> loops;
+  std::vector<int> yields; // where they are
+  bool is_known = true;
+  int code = SQLITE_ROW;
+  while (is_known && (code = sqlite3_step(program)) == SQLITE_ROW) {
+    const auto *name = reinterpret_cast<const char *>(sqlite3_column_text(program, 1)); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+    const std::string_view op(name != nullptr ? name : "");
+    const int p1 = sqlite3_column_int(program, 2);
+    const int p2 = sqlite3_column_int(program, 3);
+    is_known = std::ranges::binary_search(kKnown, op);
+    if (op == "OpenEphemeral") tables[p1] = 0;
+    if (op == "OpenRead" || op == "OpenWrite") tables[p1] = p2;
+    const int at = sqlite3_column_int(program, 0);
+    if (op == "Yield") yields.push_back(at);
+    // All programs end with one back to 1, from where they prepare to where they begin.
+    // Back to a Yield is the next row of VALUES, which are in the text.
+    if (op == "Goto" && p2 != 1 && p2 <= at && std::ranges::find(yields, p2) == yields.end()) is_known = false;
+    if (op == "Next") loops.push_back({p2, at, p1});
+  }
+  (void)sqlite3_finalize(program);
+  if (!is_known || code != SQLITE_DONE) return false;
+  // Over the list of an IN, or over what RETURNING has collected.
+  for (const Loop &a : loops)
+    for (const Loop &b : loops)
+      if (a.from < b.from && b.to < a.to) return false; // each with each can be many
+  std::erase_if(loops, [&](const Loop &l) { return tables.contains(l.cursor) && tables[l.cursor] == 0; });
+  if (loops.empty()) return true;
+  // AUTOINCREMENT looks for its table in a small one that has a row for each such table.
+  sqlite3_stmt *find = nullptr;
+  int first = 0;
+  if (sqlite3_prepare_v2(s.db, "SELECT rootpage FROM main.sqlite_schema WHERE name = 'sqlite_sequence'", -1, &find, nullptr) == SQLITE_OK && sqlite3_step(find) == SQLITE_ROW)
+    first = sqlite3_column_int(find, 0);
+  (void)sqlite3_finalize(find);
+  return loops.size() == 1 && first != 0 && tables[loops.front().cursor] == first;
 }
 
 /// `p.sql`. Not in time or not without waiting: INTERRUPT, BUSY or LOCKED.
@@ -584,7 +650,7 @@ int prepare(Session &s, Prepared &p) {
   const std::string word = first_word(p.sql);
   p.is_read = sqlite3_stmt_readonly(p.stmt) != 0 && sqlite3_column_count(p.stmt) > 0 && word != "PRAGMA";
   p.is_insert = !p.is_read && (word == "INSERT" || word == "REPLACE" || word == "WITH");
-  p.is_simple_insert = p.is_insert && word != "WITH" && !contains_select(p.sql);
+  if (p.is_read || !(p.is_insert || word == "UPDATE" || word == "DELETE")) p.little = Prepared::Little::No;
   return SQLITE_OK;
 }
 
@@ -973,7 +1039,16 @@ bool is_for_here(Session &s, Prepared &p) {
     return false;
   }
   if (p.is_read) return true;
-  if (settings.threads != Threads::Avoid && !(p.is_simple_insert && (settings.is_memory || s.has_turn))) return false;
+  if (settings.threads != Threads::Avoid) {
+    if (p.stmt == nullptr || p.little == Prepared::Little::No || !(settings.is_memory || s.has_turn)) return false;
+    // It is prepared again if a table changes, or an index is gone.
+    const int since = sqlite3_stmt_status(p.stmt, SQLITE_STMTSTATUS_REPREPARE, 0);
+    if (p.little == Prepared::Little::Unknown || p.little_since != since) {
+      p.little_since = since;
+      p.little = does_little(s, p) ? Prepared::Little::Yes : Prepared::Little::No;
+      if (p.little == Prepared::Little::No) return false;
+    }
+  }
   if (!s.has_turn) s.has_turn = s.database->turn.try_enter();
   return s.has_turn;
 }

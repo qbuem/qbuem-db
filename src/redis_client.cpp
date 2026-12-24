@@ -1,7 +1,7 @@
 #include <qbuem/db/redis_client.hpp>
 
 #include "detail/dsn.hpp"
-#include "detail/numbers.hpp"
+#include <qbuem/db/detail/numbers.hpp>
 
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/ring_queue.hpp>

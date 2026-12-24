@@ -49,6 +49,9 @@ jobs:
       - name: Every header compiles on its own
         if: ${{ !matrix.sanitize }}
         run: STACK=_stack tool/check_headers.sh $CXXFLAGS
+      - name: Every example in the documentation compiles
+        if: ${{ !matrix.sanitize }}
+        run: STACK=_stack tool/check_docs.py
       - run: >
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_DB_WERROR=ON
           -DQBUEM_DB_SANITIZE=${{ matrix.sanitize }} -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"

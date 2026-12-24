@@ -3,7 +3,7 @@
 /// The protocol of PostgreSQL (version 3), without the socket: bytes in, answers out.
 
 #include "inbox.hpp"
-#include "numbers.hpp"
+#include <qbuem/db/detail/numbers.hpp>
 
 #include <qbuem/db/value.hpp>
 

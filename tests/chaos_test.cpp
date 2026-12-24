@@ -161,7 +161,8 @@ Task<void> work(IConnectionPool &pool, int id, int rounds, Tally &t) {
         }
         ok = !(*r)->error();
         if (ok && n != 2000) { // left early
-          EXPECT_NE(co_await (*r)->next(), nullptr);
+          const bool has_more = co_await (*r)->next() != nullptr;
+          EXPECT_TRUE(has_more || (*r)->error()); // the connection may be cut just now
         }
       } else {
         ok = false;

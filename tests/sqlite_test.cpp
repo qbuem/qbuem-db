@@ -446,6 +446,74 @@ TEST(SqliteFile, NothingLongHappensOnThisThread) {
   });
 }
 
+TEST(SqliteFile, ShortWritesAreDoneAtOnce) {
+  struct Case {
+    const char *sql;
+    bool is_short;
+  };
+  const Case cases[] = {
+      {"INSERT INTO t VALUES (?, 'a', 1, 1)", true},
+      {"INSERT INTO t(name, n) VALUES ('b', 1), ('c', 2), ('d', 3)", true},
+      {"INSERT INTO t(name, n) VALUES ('e', 1) RETURNING id, name", true},
+      {"INSERT INTO t VALUES (?, 'x', 1, 1) ON CONFLICT(id) DO UPDATE SET n = excluded.n + n", true},
+      {"INSERT INTO counted(a) VALUES (?)", true}, // AUTOINCREMENT
+      {"UPDATE t SET n = n + 1, p = 2 WHERE id = ?", true},
+      {"UPDATE t SET n = 5 WHERE name = 'a'", true},
+      {"UPDATE t SET n = n + 1 WHERE id IN (?, 2, 3) RETURNING n", true},
+      {"DELETE FROM t WHERE id = ?", true},
+      {"UPDATE t SET n = n + 1 WHERE n = ?", false},
+      {"UPDATE t SET n = n + 1 WHERE id > ?", false},
+      {"DELETE FROM t WHERE id < ?", false},
+      {"DELETE FROM p WHERE id = ?", false}, // whether a row of t refers to it: there is no index
+      {"INSERT INTO watched VALUES (?)", false}, // a trigger
+      {"INSERT INTO counted(a) SELECT n FROM t", false},
+      {"INSERT INTO counted(a) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000) SELECT x FROM c", false},
+      {"INSERT INTO counted(a) VALUES (length(randomblob(?)))", false},
+      {"DELETE FROM counted", false},
+  };
+  const Dir dir;
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn("?inline_us=100000"));
+    auto conn = co_await pool->acquire();
+    IConnection &c = **conn;
+    for (const char *sql : {"CREATE TABLE p(id INTEGER PRIMARY KEY)", "INSERT INTO p VALUES (1), (2), (900)",
+                            "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT UNIQUE, n INT CHECK(n > 0), p INT REFERENCES p(id))",
+                            "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, a)", "CREATE TABLE watched(a)", "CREATE TABLE log(a)",
+                            "CREATE TRIGGER w AFTER INSERT ON watched BEGIN INSERT INTO log SELECT n FROM t; END"})
+      EXPECT_EQ(co_await code(c, sql), std::error_code{}) << c.error_message();
+    for (const auto &[sql, is_short] : cases) {
+      auto tx = co_await c.begin();
+      EXPECT_TRUE(tx);
+      const Value v[] = {900};
+      const std::span<const Value> values = std::string_view(sql).contains('?') ? std::span<const Value>(v) : std::span<const Value>{};
+      for (int i = 0; i < 2; ++i) { // new, and out of the cache
+        auto step = c.query(sql, values);
+        const bool at_once = step.await_ready();
+        auto r = co_await std::move(step);
+        // The second row with the same name or key is refused, by the same thread.
+        if (r) while (co_await (*r)->next()) {}
+        if (i > 0 || is_short) {
+          EXPECT_EQ(at_once, is_short) << sql << ", time " << i << ": " << c.error_message();
+        }
+      }
+      EXPECT_TRUE(co_await (*tx)->rollback());
+    }
+    // Without its index the same statement has to look at every row.
+    EXPECT_EQ(co_await code(c, "CREATE INDEX by_n ON t(n)"), std::error_code{});
+    EXPECT_EQ(co_await code(c, "INSERT INTO t(name, n) VALUES ('a', 7), ('b', 8)"), std::error_code{});
+    for (const char *drop : {"", "DROP INDEX by_n", ""}) {
+      if (*drop != 0) {
+        EXPECT_EQ(co_await code(c, drop), std::error_code{});
+      }
+      auto tx = co_await c.begin();
+      EXPECT_TRUE((co_await (*tx)->execute("UPDATE t SET name = name || 'x' WHERE n = 7")).has_value()) << c.error_message();
+      EXPECT_TRUE(co_await (*tx)->commit());
+    }
+    EXPECT_EQ(co_await all(c, "SELECT name FROM t WHERE n = 7"), "'axxx'");
+  });
+}
+
 TEST(SqliteFile, WritersWaitInLine) {
   const Dir dir;
   Loop loop(4);

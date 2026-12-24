@@ -18,8 +18,10 @@
  *   the way to another thread. What takes longer is stopped and goes on in another thread, and
  *   the same statement goes there directly the next times. A page that is not in memory is read
  *   from the disk here.
- * - **in another thread** to write: a commit may have to wait for the disk. Only an INSERT with
- *   VALUES in a transaction, which writes to memory until the commit, is done here.
+ * - **in another thread** to write: a commit may have to wait for the disk. Within a transaction
+ *   only memory is written until the commit. So a statement there that has no loop, such as an
+ *   INSERT of VALUES or an UPDATE by the key, is done here. Not if there is a trigger or a function
+ *   in it. The driver looks at the program that SQLite makes of a statement to find that out.
  *
  * SQLite has one writer at a time. The writers of a pool wait in line, first come, first served,
  * without a thread; so there is no "database is locked" between them. Only for other pools and

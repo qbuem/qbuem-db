@@ -36,6 +36,7 @@
 
 #include <qbuem/core/task.hpp>
 #include <qbuem/db/db_error.hpp>
+#include <qbuem/db/detail/numbers.hpp>
 #include <qbuem/db/driver.hpp>
 #include <qbuem/db/identifier.hpp>
 #include <qbuem/db/value.hpp>
@@ -110,11 +111,7 @@ template <OrmScalar F>
 /** @brief Out of a row. False if something would be lost. */
 template <OrmScalar F>
 [[nodiscard]] bool convert(const Value &v, F &to) {
-  const auto number = [&v]<typename N>(N &n) {
-    const auto s = v.get<std::string_view>();
-    const auto r = std::from_chars(s.data(), s.data() + s.size(), n);
-    return r.ec == std::errc{} && r.ptr == s.data() + s.size();
-  };
+  const std::string_view text = v.get<std::string_view>(); // empty if it is none
   if constexpr (OrmEnum<F>) {
     std::underlying_type_t<F> n{};
     if (!convert(v, n)) return false;
@@ -127,14 +124,14 @@ template <OrmScalar F>
     else if (const double d = v.get<double>(); v.is<double>()) {
       if (!(d >= -0x1p63 && d < 0x1p63) || static_cast<double>(static_cast<int64_t>(d)) != d) return false;
       n = static_cast<int64_t>(d);
-    } else if (!v.is<std::string_view>() || !number(n)) return false;
+    } else if (!db::detail::to_int(text, n)) return false;
     if (!std::in_range<F>(n)) return false;
     to = static_cast<F>(n);
     return true;
   } else if constexpr (OrmFloat<F>) {
     double d = v.get<double>();
     if (v.is<int64_t>()) d = static_cast<double>(v.get<int64_t>());
-    else if (!v.is<double>() && (!v.is<std::string_view>() || !number(d))) return false;
+    else if (!v.is<double>() && !db::detail::to_double(text, d)) return false;
     to = static_cast<F>(d);
     return true;
   } else if constexpr (OrmBool<F>) {
@@ -173,6 +170,27 @@ template <OrmScalar F>
   if (v.is_null()) return std::nullopt;
   return from_value<F>(v);
 }
+
+namespace detail {
+/// Parameters. A few need no memory of their own.
+class Params {
+public:
+  void push_back(const Value &v) {
+    if (n_ < few_.size()) {
+      few_[n_++] = v;
+      return;
+    }
+    if (many_.empty()) many_.assign(few_.begin(), few_.end());
+    many_.push_back(v);
+  }
+  [[nodiscard]] std::span<const Value> all() const noexcept { return many_.empty() ? std::span(few_).first(n_) : std::span(many_); }
+
+private:
+  std::array<Value, 12> few_;
+  std::vector<Value> many_;
+  size_t n_ = 0;
+};
+} // namespace detail
 
 // ─── A table ─────────────────────────────────────────────────────────────────
 
@@ -217,6 +235,8 @@ public:
   // SELECT. `p` is the number of the parameter.
 
   [[nodiscard]] const std::string &sql_select_all() const noexcept { return select_; }
+  /** @brief For `bind_pk()`: the row with this primary key. */
+  [[nodiscard]] const std::string &sql_select_pk() const noexcept { return find_; }
   [[nodiscard]] std::string sql_select_where(std::string_view col, int p = 1) const { return where(select_, equal(col, p)); }
   [[nodiscard]] std::string sql_select_ordered(std::string_view col, std::string_view order_col, int p = 1, SortOrder order = SortOrder::Asc) const {
     return sql_select_where(col, p) + ordered(order_col, order);
@@ -295,25 +315,37 @@ public:
   [[nodiscard]] std::vector<Value> bind_batch(std::span<const T> objects) const {
     std::vector<Value> to;
     to.reserve(objects.size() * insert_count_);
-    for (const T &v : objects)
-      for (const Field &f : fields_)
-        if (f.is_inserted()) to.push_back(f.get(v));
+    for (const T &v : objects) put_insert(to, v);
     return to;
   }
   [[nodiscard]] std::vector<Value> bind_upsert(const T &v) const {
     std::vector<Value> to;
     to.reserve(fields_.size());
-    for (const Field &f : fields_)
-      if (f.kind != Kind::ReadOnly) to.push_back(f.get(v));
+    put_upsert(to, v);
     return to;
   }
   [[nodiscard]] std::vector<Value> bind_update(const T &v) const {
     std::vector<Value> to;
     to.reserve(fields_.size());
+    put_update(to, v);
+    return to;
+  }
+  /** @brief The same, to the end of anything with `push_back()`. */
+  template <typename To>
+  void put_insert(To &to, const T &v) const {
+    for (const Field &f : fields_)
+      if (f.is_inserted()) to.push_back(f.get(v));
+  }
+  template <typename To>
+  void put_upsert(To &to, const T &v) const {
+    for (const Field &f : fields_)
+      if (f.kind != Kind::ReadOnly) to.push_back(f.get(v));
+  }
+  template <typename To>
+  void put_update(To &to, const T &v) const {
     for (const Field &f : fields_)
       if (f.kind == Kind::Plain) to.push_back(f.get(v));
     if (key_ != nullptr) to.push_back(key_->get(v));
-    return to;
   }
   [[nodiscard]] std::vector<Value> bind_pk(const T &v) const {
     if (key_ == nullptr) return {};
@@ -507,6 +539,7 @@ private:
     insert_ = insert_count_ != 0 ? build_insert(1) + tail(returning) : "";
     upsert_ = key_ != nullptr ? build_upsert() + tail(returning) : "";
     update_ = key_ != nullptr && plain != 0 ? build_update() + tail(returning) : "";
+    find_ = key_ != nullptr ? where(select_, equal(key_->col, 1)) : "";
     delete_ = key_ != nullptr ? where("DELETE FROM " + table_, equal(key_->col, 1)) : "";
     return *this;
   }
@@ -517,6 +550,7 @@ private:
   size_t insert_count_ = 0;
   Dialect dialect_ = Dialect::PostgreSQL;
   std::string select_;
+  std::string find_;
   std::string insert_;
   std::string upsert_;
   std::string update_;
@@ -577,19 +611,29 @@ Task<Result<std::vector<T>>> select(IConnection &conn, std::string sql, std::vec
 template <typename T, typename Key>
 Task<Result<std::optional<T>>> find(IConnection &conn, Key key) {
   const TableMeta<T> &m = meta<T>();
-  std::vector<Value> params;
-  if constexpr (OrmScalar<Key>) params.push_back(to_value(key));
-  else params.emplace_back(key); // such as a string_view
-  auto r = co_await select<T>(conn, m.sql_select_where(m.pk_col()), std::move(params));
-  if (!r) co_return std::unexpected(r.error());
-  if (r->empty()) co_return std::optional<T>{};
-  co_return std::optional<T>(std::move(r->front()));
+  if (m.pk_col().empty()) throw std::invalid_argument("orm: a table without a primary key");
+  std::array<Value, 1> id;
+  if constexpr (OrmScalar<Key>) id[0] = to_value(key);
+  else id[0] = Value(key); // such as a string_view
+  auto rows = co_await conn.query(m.sql_select_pk(), id);
+  if (!rows) co_return std::unexpected(rows.error());
+  std::optional<T> found;
+  while (const IRow *row = co_await (*rows)->next()) {
+    if (found) continue;
+    try {
+      found = m.read_row_indexed(*row);
+    } catch (const std::range_error &) {
+      co_return std::unexpected(make_error_code(DbError::InvalidArgument));
+    }
+  }
+  if ((*rows)->error()) co_return std::unexpected((*rows)->error());
+  co_return found;
 }
 
 namespace detail {
 /// Run it. If it returns a row, that is `v` then. @returns How many rows were changed.
 template <typename T>
-Task<Result<uint64_t>> store(IConnection &conn, const std::string &sql, std::vector<Value> params, T &v, bool sets_key) {
+Task<Result<uint64_t>> store(IConnection &conn, const std::string &sql, std::span<const Value> params, T &v, bool sets_key) {
   const TableMeta<T> &m = meta<T>();
   auto rows = co_await conn.query(sql, params);
   if (!rows) co_return std::unexpected(rows.error());
@@ -615,7 +659,9 @@ Task<Result<uint64_t>> store(IConnection &conn, const std::string &sql, std::vec
 template <typename T>
 Task<Result<void>> insert(IConnection &conn, T &v) {
   const TableMeta<T> &m = meta<T>();
-  auto r = co_await detail::store(conn, m.sql_insert(), m.bind_insert(v), v, true);
+  detail::Params params;
+  m.put_insert(params, v);
+  auto r = co_await detail::store(conn, m.sql_insert(), params.all(), v, true);
   if (!r) co_return std::unexpected(r.error());
   co_return Result<void>{};
 }
@@ -641,7 +687,9 @@ Task<Result<uint64_t>> insert_all(IConnection &conn, std::span<const T> all) {
 template <typename T>
 Task<Result<void>> upsert(IConnection &conn, T &v) {
   const TableMeta<T> &m = meta<T>();
-  auto r = co_await detail::store(conn, m.sql_upsert_pk(), m.bind_upsert(v), v, false);
+  detail::Params params;
+  m.put_upsert(params, v);
+  auto r = co_await detail::store(conn, m.sql_upsert_pk(), params.all(), v, false);
   if (!r) co_return std::unexpected(r.error());
   co_return Result<void>{};
 }
@@ -650,7 +698,9 @@ Task<Result<void>> upsert(IConnection &conn, T &v) {
 template <typename T>
 Task<Result<bool>> update(IConnection &conn, T &v) {
   const TableMeta<T> &m = meta<T>();
-  auto r = co_await detail::store(conn, m.sql_update_pk(), m.bind_update(v), v, false);
+  detail::Params params;
+  m.put_update(params, v);
+  auto r = co_await detail::store(conn, m.sql_update_pk(), params.all(), v, false);
   if (!r) co_return std::unexpected(r.error());
   co_return *r != 0;
 }
