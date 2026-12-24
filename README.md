@@ -1,429 +1,283 @@
 # qbuem-db
 
-C++23 DB driver library built on qbuem-stack.
-PostgreSQL · MySQL/MariaDB (async / cloud) · SQLite3 · Redis drivers,
-a template-based ORM, and a driver-independent migration framework.
+PostgreSQL, MySQL and MariaDB, SQLite and Redis for C++23 coroutines on
+[qbuem-stack](https://github.com/qbuem/qbuem-stack), with a small ORM and migrations.
+No driver blocks the thread that calls it.
 
-## Components
-
-| Target | File | Description |
-|--------|------|-------------|
-| `qbuem-db::orm` | `src/db/orm.hpp` | Header-only generic ORM — SQL generation + batch/paged/count + result mapping |
-| `qbuem-db::migration` | `src/db/migration/migrator.hpp` | Header-only migration framework |
-| `qbuem-db::postgresql_driver` | `src/db/postgresql_driver.{hpp,cpp}` | libpq-based **async** PostgreSQL driver |
-| `qbuem-db::mysql_driver` | `src/db/mysql_driver.{hpp,cpp}` | libmysqlclient-based MySQL/MariaDB driver |
-| `qbuem-db::sqlite3_driver` | `src/db/sqlite3_driver.{hpp,cpp}` | SQLite3 amalgamation driver (development / test) |
-| `qbuem-db::redis_client` | `src/db/redis_client.{hpp,cpp}` | **Async** Redis client (RESP2, no external deps) |
-
-## Build Dependencies
-
-| Dependency | Management | Purpose |
-|------------|-----------|---------|
-| qbuem-stack | `FetchContent` (GIT) | Interfaces, Reactor, Task |
-| SQLite3 amalgamation 3.49.1 | `FetchContent` (ZIP) | SQLite3 driver |
-| libpq (PostgreSQL 17.2) | `ExternalProject_Add` (source build) | PostgreSQL driver |
-| libmysqlclient (system) | `find_library` | MySQL driver (optional) |
-
-> MySQL driver: `apt install libmysqlclient-dev` (or `dnf install mysql-devel`)
-> PostgreSQL / SQLite3 / Redis: no external system libraries required
-
-## Usage (FetchContent)
-
-```cmake
-FetchContent_Declare(
-    qbuem_db
-    GIT_REPOSITORY https://github.com/qbuem/qbuem-db.git
-    GIT_TAG        main
-)
-FetchContent_MakeAvailable(qbuem_db)
-
-target_link_libraries(your_target PRIVATE
-    qbuem-db::orm
-    qbuem-db::migration
-    qbuem-db::postgresql_driver   # production (async)
-    qbuem-db::mysql_driver        # MySQL/MariaDB cloud
-    qbuem-db::sqlite3_driver      # development / test
-    qbuem-db::redis_client        # cache / session
-)
-```
-
----
-
-## ORM (`src/db/orm.hpp`)
-
-Header-only ORM based on C++23 Concepts. **Compatible with all drivers** — Dialect setting automatically adjusts placeholders, RETURNING, and UPSERT syntax.
-
-### Dialect Configuration
-
-| Dialect | Placeholder | RETURNING | UPSERT |
-|---------|------------|-----------|--------|
-| `Dialect::PostgreSQL` (default) | `$1, $2, …` | included | `ON CONFLICT … EXCLUDED` |
-| `Dialect::MySQL` | `?` | excluded | `ON DUPLICATE KEY UPDATE VALUES(col)` |
-| `Dialect::SQLite` | `?` | excluded | `ON CONFLICT … EXCLUDED` |
-
+<!-- cpp-all:
+struct User { int64_t id; std::string email; std::optional<int> age; std::string created_at; };
+-->
+<!-- cpp-top: using namespace qbuem::db; -->
 ```cpp
-// For MySQL/SQLite — set dialect explicitly
-orm::register_table<User>("users")
-    .dialect(Dialect::MySQL)   // or Dialect::SQLite
-    .pk("id",    &User::id)
-    .col("email", &User::email)
-    .col("name",  &User::name);
-// → sql_insert() = "INSERT INTO users(email,name) VALUES (?,?)"  (no RETURNING)
-// → sql_upsert_pk() = "INSERT … ON DUPLICATE KEY UPDATE email=VALUES(email),…"
-```
-
-### Supported Field Types
-
-| C++ Type | DB Type | Concept |
-|---------|---------|---------|
-| `int16_t`, `int32_t`, `int64_t`, `uint32_t` | INTEGER | `OrmInt` |
-| `double`, `float` | REAL | `OrmFloat` |
-| `std::string` | TEXT | `OrmText` |
-| `bool` | BOOLEAN | `OrmBool` |
-| `std::optional<T>` | NULL-able | `OrmOptional` |
-
-### SQL Generation Methods
-
-> SQL examples below use `Dialect::PostgreSQL`. MySQL/SQLite automatically converts `$N` → `?`.
-
-| Method | Generated SQL (PostgreSQL) |
-|--------|---------------------------|
-| `sql_select_all()` | `SELECT id,… FROM users` |
-| `sql_select_where("email")` | `SELECT … WHERE email=$1` |
-| `sql_select_ordered("email","id")` | `SELECT … WHERE email=$1 ORDER BY id ASC` |
-| `sql_select_all_ordered("id", Desc)` | `SELECT … ORDER BY id DESC` |
-| `sql_select_raw_where("id > 100")` | `SELECT … WHERE id > 100` |
-| `sql_select_where_in("id", 3)` | `SELECT … WHERE id IN ($1,$2,$3)` |
-| `sql_select_where_null("bio")` | `SELECT … WHERE bio IS NULL` |
-| `sql_select_where_not_null("bio")` | `SELECT … WHERE bio IS NOT NULL` |
-| `sql_select_where_between("age")` | `SELECT … WHERE age BETWEEN $1 AND $2` |
-| `sql_select_where_like("name")` | `SELECT … WHERE name LIKE $1` |
-| `sql_select_paged()` | `SELECT … LIMIT $1 OFFSET $2` |
-| `sql_select_where_paged("email")` | `SELECT … WHERE email=$1 LIMIT $2 OFFSET $3` |
-| `sql_select_all_ordered_paged("id")` | `SELECT … ORDER BY id ASC LIMIT $1 OFFSET $2` |
-| `sql_count()` | `SELECT COUNT(*) FROM users` |
-| `sql_count_where("email")` | `SELECT COUNT(*) … WHERE email=$1` |
-| `sql_count_raw_where("id > 100")` | `SELECT COUNT(*) … WHERE id > 100` |
-| `sql_count_where_in("id", 3)` | `SELECT COUNT(*) … WHERE id IN ($1,$2,$3)` |
-| `sql_select_where2("email","name")` | `SELECT … WHERE email=$1 AND name=$2` |
-| `sql_select_where3("a","b","c")` | `SELECT … WHERE a=$1 AND b=$2 AND c=$3` |
-| `sql_insert()` | `INSERT INTO users(email,name,bio) VALUES ($1,$2,$3) RETURNING *` |
-| `sql_insert_batch(3)` | `INSERT … VALUES ($1,$2,$3),($4,$5,$6),($7,$8,$9) RETURNING *` |
-| `sql_upsert_pk()` | `INSERT … ON CONFLICT (id) DO UPDATE SET … RETURNING *` |
-| `sql_update_pk()` | `UPDATE users SET email=$1,… WHERE id=$N RETURNING *` |
-| `sql_update_col_pk("name")` | `UPDATE users SET name=$1 WHERE id=$2 RETURNING *` |
-| `sql_delete_pk()` | `DELETE FROM users WHERE id=$1` |
-| `sql_delete_where("email")` | `DELETE FROM users WHERE email=$1` |
-| `sql_delete_where2("email","name")` | `DELETE … WHERE email=$1 AND name=$2` |
-
-### Parameter Binding
-
-```cpp
-auto& m = orm::meta<User>();
-
-// Single INSERT
-auto params = m.bind_insert(user);               // non-PK values in order
-
-// UPDATE (non-PK first, PK last)
-auto params = m.bind_update(user);
-
-// Batch INSERT (3 rows)
-auto params = m.bind_batch(std::span{users, 3}); // pair with sql_insert_batch(3)
-
-// WHERE condition
-auto params = m.bind_val(email);                 // 1 value
-auto params = m.bind_val2(email, name);          // 2 values
-auto params = m.bind_val3(a, b, c);              // 3 values
-
-// WHERE + LIMIT + OFFSET (pagination)
-auto params = m.bind_paged(email, 20, 0);        // email=$1, limit=20, offset=0
-
-// IN clause — accepts any range (vector, span, initializer_list, etc.)
-std::vector<int64_t> ids = {1, 2, 3};
-auto params = m.bind_in(ids);
-auto params = m.bind_in(std::vector<std::string>{"a@b.com", "c@d.com"});
-```
-
-### Reading Results
-
-```cpp
-while (auto* row = co_await rs->next()) {
-    User u = m.read_row(*row);         // column-name based (safe)
-    User u = m.read_row_indexed(*row); // index-based (faster)
+Task<Result<std::string>> name_of(IConnectionPool &pool, int64_t id) {
+  auto conn = co_await pool.acquire();
+  if (!conn) co_return std::unexpected(conn.error());
+  const Value params[] = {id};
+  auto rows = co_await (*conn)->query("SELECT name FROM users WHERE id = $1", params);
+  if (!rows) co_return std::unexpected(rows.error());
+  const IRow *row = co_await (*rows)->next();
+  if (row == nullptr) co_return std::string("nobody");
+  co_return std::string(row->get("name").get<std::string_view>());
 }
 ```
 
-### Full Driver Usage Example
+| Component | Header | Needs |
+|---|---|---|
+| `qbuem-db::postgresql_driver` | [`postgresql_driver.hpp`](include/qbuem/db/postgresql_driver.hpp) | nothing: it speaks the protocol itself. Tested with PostgreSQL 17 |
+| `qbuem-db::mysql_driver` | [`mysql_driver.hpp`](include/qbuem/db/mysql_driver.hpp) | nothing. Tested with MySQL 8.4 and MariaDB 11.4 |
+| `qbuem-db::redis_client` | [`redis_client.hpp`](include/qbuem/db/redis_client.hpp) | nothing. Tested with Redis 7 |
+| `qbuem-db::sqlite3_driver` | [`sqlite3_driver.hpp`](include/qbuem/db/sqlite3_driver.hpp) | SQLite 3.37 or later |
+| `qbuem-db::orm` | [`orm.hpp`](include/qbuem/db/orm.hpp) | header only |
+| `qbuem-db::migration` | [`migrator.hpp`](include/qbuem/db/migration/migrator.hpp) | header only |
 
+TLS needs OpenSSL. Each header begins with the whole documentation of its component: DSN, types,
+limits.
+
+## When to use it, and when not
+
+**Good for** servers on qbuem-stack in which many coroutines share a few threads and
+connections: a query costs few allocations, a slow one holds up nobody else, and the same
+interface serves four databases.
+
+**Not good for**
+
+- programs that are not built on qbuem-stack. The drivers need its reactor.
+- one query after the other with nothing else to do. A blocking library saves the wait for an event:
+  about 1 µs with libpq and libmysqlclient, 0.2 µs with SQLite.
+- Windows; COPY of PostgreSQL; Kerberos; Redis Cluster and Sentinel. None of these is there.
+- SQLite where only throughput of small commits counts. Another thread does them here: that keeps
+  the reactor free, but one takes 30 µs in place of 4.
+
+## Install
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(qbuem_db GIT_REPOSITORY https://github.com/qbuem/qbuem-db.git GIT_TAG v3.0.0)
+FetchContent_MakeAvailable(qbuem_db)
+target_link_libraries(app PRIVATE qbuem-db::postgresql_driver qbuem-db::orm)
+```
+
+or, once it is installed, `find_package(qbuem-db 3 REQUIRED COMPONENTS postgresql_driver orm)`.
+qbuem-stack is taken from the project if it has it, then from the system, and is fetched otherwise.
+Linux and macOS; GCC 13, Clang 18, Apple clang, or newer. `-DQBUEM_DB_MYSQL=OFF` and the like leave out what
+you do not need.
+
+## Connect and ask
+
+<!-- cpp-top: using namespace qbuem::db; -->
 ```cpp
-// PostgreSQL (default — RETURNING gives inserted row immediately)
-auto& m = orm::meta<User>();
-auto rs = co_await conn->query(m.sql_insert(), m.bind_insert(user));
-User inserted = m.read_row(*co_await (*rs)->next());
+Task<Result<void>> example() {
+  const auto driver = make_postgresql_driver(); // or make_mysql_driver(), make_sqlite_driver()
+  auto pool = co_await driver->pool("postgresql://shop:secret@db.example.com/shop?sslmode=verify-full", {.max_size = 8});
+  if (!pool) {
+    std::cerr << last_connect_error() << '\n'; // what the server said
+    co_return std::unexpected(pool.error());
+  }
+  auto conn = co_await (*pool)->acquire(); // waits if all are in use, and goes back by itself
+  if (!conn) co_return std::unexpected(conn.error());
 
-// MySQL (no RETURNING — obtain PK via last_insert_id)
-auto& m = orm::meta<User>();  // registered with dialect(Dialect::MySQL)
-auto rs = co_await conn->query(m.sql_insert(), m.bind_insert(user));
-user.id = static_cast<int64_t>((*rs)->last_insert_id());
-
-// IN query (same for all drivers)
-std::vector<int64_t> ids = {10, 20, 30};
-auto sql    = m.sql_select_where_in("id", ids.size());
-auto params = m.bind_in(ids);
-auto rs2    = co_await conn->query(sql, params);
+  const Value params[] = {"%@example.com", 100};
+  auto rows = co_await (*conn)->query("SELECT id, email FROM users WHERE email LIKE $1 LIMIT $2", params);
+  if (!rows) co_return std::unexpected(rows.error());
+  while (const IRow *row = co_await (*rows)->next()) // valid until the next one
+    std::cout << row->get("id").get<int64_t>() << ' ' << row->get("email").get<std::string_view>() << '\n';
+  if ((*rows)->error()) co_return std::unexpected((*rows)->error()); // the end, or an error?
+  co_return Result<void>{};
+}
 ```
 
----
+`$1`, `$2` work with all of them; `?` with MySQL and SQLite as well. Statements that come again are
+prepared and kept without your doing. Parameters are never put into the text.
 
-## PostgreSQL Driver (`postgresql_driver`)
+Errors are a `DbError`, the same for all databases: `UniqueViolation`, `StatementTimeout`,
+`ConnectionLost`... `error_message()` has the text of the server.
 
-### Async Architecture
+## Transactions
 
-```
-PgDriver (IDBDriver)
-  └─ PgConnectionPool (IConnectionPool)
-       ├─ Slot[]          — PGconn + mutex + stmt_counter
-       ├─ PgConnection    (IConnection)   — acquire/release pair
-       ├─ PgTransaction   (ITransaction)  — BEGIN/COMMIT/ROLLBACK/SAVEPOINT
-       └─ PgStatement     (IStatement)    — PQsendQueryPrepared
-```
-
-```
-PQsendQueryParams()  ─→  PgFlushAwaiter  ─→  PgReadAwaiter
-    (non-blocking send)   (wait socket writable)  (socket readable + result complete)
-```
-
-### DSN
-
-```
-postgresql://user:pass@host:5432/dbname
-postgresql://host/dbname
-postgresql:///dbname    — Unix socket
-```
-
-### Binary Protocol OID Mapping
-
-| PG OID | C++ Type | Value Type |
-|--------|---------|-----------|
-| 16 (bool) | `bool` | `Value::Bool` |
-| 20 (int8) | `int64_t` | `Value::Int64` |
-| 21 (int2) | `int16_t` | `Value::Int64` |
-| 23 (int4) | `int32_t` | `Value::Int64` |
-| 700 (float4) | `float` | `Value::Float64` |
-| 701 (float8) | `double` | `Value::Float64` |
-| 17 (bytea) | blob | `Value::Blob` |
-| others | text | `Value::Text` |
-
----
-
-## MySQL/MariaDB Driver (`mysql_driver`)
-
-### Cloud Compatibility
-
-| Service | Notes |
-|---------|-------|
-| Amazon RDS for MySQL | Fully compatible |
-| Amazon Aurora MySQL | Fully compatible |
-| Google Cloud SQL (MySQL) | Fully compatible |
-| Azure Database for MySQL | Fully compatible |
-| PlanetScale | MySQL-compatible |
-| TiDB Cloud | MySQL-compatible |
-| MariaDB SkySQL | MariaDB DSN |
-
-### DSN
-
-```
-mysql://user:pass@host:3306/dbname
-mysql://user:pass@host/dbname      — default port 3306
-mysql://user:pass@host/db?ssl=true — force TLS
-mariadb://user:pass@host/dbname    — MariaDB
-```
-
-### Features
-
-- `$N` → `?` placeholder auto-conversion (ORM-compatible)
-- UTF8MB4 default charset
-- Multi-connection pool (respects PoolConfig.max_size)
-- Prepared statements (MYSQL_STMT)
-- Transactions / savepoints
-- TLS/SSL options
-
+<!-- cpp-top: using namespace qbuem::db; -->
 ```cpp
-#include "db/mysql_driver.hpp"
-
-auto driver = qbuem_routine::make_mysql_driver();
-auto pool_r = co_await driver->pool(
-    "mysql://user:pass@db.example.com/mydb",
-    { .min_size=2, .max_size=10 });
-// Same IConnection interface as PostgreSQL from here
+Task<Result<void>> move_money(IConnection &conn, int64_t from, int64_t to, int64_t cents) {
+  // Committed if it returns a value, undone if it returns an error or throws. After a deadlock or a
+  // serialization failure it is tried again.
+  co_return co_await with_transaction(conn, [=](ITransaction &tx) -> Task<Result<void>> {
+    const Value take[] = {cents, from};
+    const Value give[] = {cents, to};
+    if (auto r = co_await tx.execute("UPDATE accounts SET cents = cents - $1 WHERE id = $2", take); !r) co_return std::unexpected(r.error());
+    if (auto r = co_await tx.execute("UPDATE accounts SET cents = cents + $1 WHERE id = $2", give); !r) co_return std::unexpected(r.error());
+    co_return Result<void>{};
+  });
+}
 ```
 
----
+With PostgreSQL and MySQL, BEGIN goes out together with the first statement, which saves a
+round trip. An `ITransaction` that is destroyed before `commit()` is rolled back.
 
-## SQLite3 Driver (`sqlite3_driver`)
+## Redis
 
-For development and test environments only. Same interface as PostgreSQL / MySQL.
-
-```
-sqlite:///path/to/file.db   — file database
-sqlite://:memory:           — in-memory (tests)
-```
-
-- SQLite3 amalgamation compiled directly (no system library required)
-- WAL mode + `synchronous=NORMAL` + `foreign_keys=ON`
-
----
-
-## Redis Client (`redis_client`)
-
-Pure POSIX sockets + RESP2 protocol. No external dependencies.
-Fully async, integrated with the qbuem Reactor.
-
-### Cloud Compatibility
-
-| Service | Notes |
-|---------|-------|
-| Amazon ElastiCache (Redis OSS) | Fully compatible |
-| Upstash (Serverless Redis) | Fully compatible |
-| Redis Cloud | Fully compatible |
-| Google Cloud Memorystore | Fully compatible |
-| Azure Cache for Redis | Fully compatible |
-
-### DSN
-
-```
-redis://host:6379
-redis://:password@host:6379
-redis://user:password@host:6379/2   — select DB 2
-```
-
-### Usage
-
+<!-- cpp-top: using namespace qbuem::redis; -->
 ```cpp
-#include "db/redis_client.hpp"
+Task<Result<void>> example() {
+  auto client = co_await RedisClient::connect("redis://:secret@localhost:6379");
+  if (!client) co_return std::unexpected(client.error());
+  RedisClient &redis = **client; // one for each thread, for all of its coroutines
 
-using namespace qbuem_routine::redis;
+  (void)co_await redis.set("user:7", "Ada", 1h);
+  auto name = co_await redis.get("user:7"); // Result<std::optional<std::string>>
+  auto some = co_await redis.mget({"user:7", "user:8"});
 
-// Connect
-auto client_r = co_await RedisClient::connect("redis://localhost:6379");
-auto& redis = **client_r;
+  auto a = redis.incr("hits"); // these two go out in one packet
+  auto b = redis.incr("visits");
+  (void)co_await a;
+  (void)co_await b;
 
-// Strings
-co_await redis.set("key", "value", 3600);   // EX 1 hour
-auto val = co_await redis.get("key");        // RedisValue{String, "value"}
-auto cnt = co_await redis.incr("counter");   // int64_t
-auto ttl = co_await redis.ttl("key");        // int64_t (seconds)
-auto many = co_await redis.mget({"k1", "k2"}); // vector<optional<string>>
-
-// Hash
-co_await redis.hset("user:1", "name", "Alice");
-auto name = co_await redis.hget("user:1", "name"); // optional<string>
-auto all  = co_await redis.hgetall("user:1");       // vector<pair<string,string>>
-
-// List
-co_await redis.rpush("queue", "task1");
-auto item = co_await redis.lpop("queue");    // optional<string>
-
-// Set
-co_await redis.sadd("tags", "cpp");
-auto members = co_await redis.smembers("tags"); // vector<string>
-
-// Sorted Set
-co_await redis.zadd("leaderboard", 100.0, "alice");
-auto rank = co_await redis.zrank("leaderboard", "alice");
-
-// Arbitrary command
-auto r = co_await redis.command({"CONFIG", "GET", "maxmemory"});
+  // A lock: only if nobody has it, and not for ever.
+  auto mine = co_await redis.set("lock", "me", SetOptions{.ttl = 5s, .only_if_new = true});
+  auto bits = co_await redis.call<int64_t>("BITCOUNT", "bitmap"); // any other command
+  co_return Result<void>{};
+}
 ```
 
-### Supported Commands
+`RedisSubscriber` receives messages, and `RedisPool` has connections for commands that block.
 
-| Category | Commands |
-|----------|---------|
-| Strings | GET · SET(TTL) · GETSET · SETNX · DEL · EXISTS · EXPIRE · TTL · PTTL · INCR · INCRBY · DECR · DECRBY · MGET · MSET |
-| Hash | HGET · HSET · HSETNX · HDEL · HEXISTS · HGETALL · HKEYS · HVALS · HLEN |
-| List | LPUSH · RPUSH · LPOP · RPOP · LRANGE · LLEN · LINDEX |
-| Set | SADD · SREM · SMEMBERS · SCARD · SISMEMBER |
-| Sorted Set | ZADD · ZREM · ZRANGE · ZRANGEBYSCORE · ZSCORE · ZCARD · ZRANK |
-| Other | TYPE · KEYS · SCAN · RENAME · PERSIST · PING · FLUSHDB · INFO · command(args) |
+## Structs in place of rows
 
----
-
-## Migration Framework (`migration/migrator.hpp`)
-
-Driver-independent schema version management. History stored in the `__schema_migrations` table.
-
-### Defining Migrations
-
+<!-- cpp-top: using namespace qbuem::db; -->
 ```cpp
-#include "db/migration/migrator.hpp"
-using namespace qbuem_routine::migration;
-
-static const std::vector<Migration> kMigrations = {
-    {
-        .version = 1,
-        .description = "create users table",
-        .up = R"sql(
-            CREATE TABLE users (
-                id    BIGSERIAL PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE,
-                name  TEXT NOT NULL
-            )
-        )sql",
-        .down = "DROP TABLE users",
-    },
-    {
-        .version = 2,
-        .description = "add bio column",
-        .up = "ALTER TABLE users ADD COLUMN bio TEXT",
-        .down = "ALTER TABLE users DROP COLUMN bio",
-    },
-};
+void at_the_start() {
+  orm::register_table<User>("users")
+      .dialect(orm::Dialect::PostgreSQL)
+      .pk("id", &User::id)
+      .col("email", &User::email)
+      .col("age", &User::age)                               // std::optional: may be NULL
+      .col_server_default("created_at", &User::created_at); // only read
+}
+Task<Result<void>> example(IConnection &conn) {
+  User u{.email = "ada@example.com"};
+  if (auto r = co_await orm::insert(conn, u); !r) co_return r; // u.id and u.created_at are set
+  u.age = 36;
+  (void)co_await orm::update(conn, u);
+  auto found = co_await orm::find<User>(conn, u.id); // Result<std::optional<User>>
+  const auto &m = orm::meta<User>();
+  auto all = co_await orm::select<User>(conn, m.sql_select_where("email"), m.bind_val(u.email));
+  co_return Result<void>{};
+}
 ```
 
-### Running Migrations
+It makes SQL for one table and reads rows into structs. It does not know relations between
+tables and does not build joins: write those as SQL, and `select<T>()` reads them by the names of
+their columns.
 
+## Migrations
+
+<!-- cpp-top: using namespace qbuem::db; -->
 ```cpp
-auto conn_r = co_await pool->acquire();
-MigrationRunner runner{kMigrations, **conn_r};  // PostgreSQL: Dollar (default)
-// MigrationRunner runner{kMigrations, **conn_r, PlaceholderStyle::Question}; // MySQL/SQLite
-
-// Apply all pending migrations
-auto result = co_await runner.migrate();
-// → MigrationResult{ .applied=2, .skipped=0, .latest=2 }
-
-// Apply up to a specific version
-co_await runner.migrate_to(1);
-
-// Roll back the latest migration
-co_await runner.rollback();
-
-// Roll back all migrations above a version
-co_await runner.rollback_to(1);
-
-// Check status
-auto status = co_await runner.status();
-for (auto& s : *status)
-    std::print("{:04d} {:30s} {}\n",
-               s.version, s.description, s.applied ? "applied" : "pending");
+Task<Result<void>> bring_up_to_date(IConnection &conn) {
+  static const std::vector<migration::Migration> kAll = {
+      {.version = 1, .description = "users", .up = "CREATE TABLE users(id BIGINT PRIMARY KEY, email TEXT)", .down = "DROP TABLE users"},
+      {.version = 2, .description = "names", .up = "ALTER TABLE users ADD COLUMN name TEXT", .down = "ALTER TABLE users DROP COLUMN name"},
+  };
+  migration::MigrationRunner runner(kAll, conn);
+  if (auto r = co_await runner.migrate(); !r) co_return std::unexpected(r.error());
+  co_return Result<void>{};
+}
 ```
 
----
+Several programs may do this at the same time. Each migration is a transaction, but not with MySQL
+and MariaDB: there CREATE and ALTER commit by themselves. Put one statement in each.
 
-## Build
+## How fast it is
 
-```bash
-# Default build (MySQL auto-detected)
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_COMPILER=g++-13 \
-      -B build
-cmake --build build
+Everything on one machine: Linux in a VM on an Apple M-series processor, GCC 14 `-O3`, the server
+beside the client, connected through the loopback. A range is that of the medians of three
+rounds, two for the ORM; a single number is a median. **A real network adds its own time to all of them**, and a VM is not the
+machine you will use. Run `bench/bench_server <dsn>`, `bench_redis`, `bench_sqlite` and `bench_orm`
+on yours.
 
-# Disable MySQL
-cmake -G Ninja -DQBUEM_DB_MYSQL=OFF -B build
+The libraries marked † block the thread while they wait. That is the least latency possible for one
+query, and the thread can do nothing else meanwhile.
 
-# Disable Redis
-cmake -G Ninja -DQBUEM_DB_REDIS=OFF -B build
+**PostgreSQL 16**, median in µs
+
+| | qbuem-db | libpq † | libpqxx † |
+|---|---|---|---|
+| a row by its key, prepared | 9.9–10.2 | **9.0–9.2** | 10.1–10.2 |
+| the same as text | **9.4–9.5** | 17.2–17.8 | |
+| 1000 rows | **132–138** | 170–176 | 222–228 |
+| a text of 100 KB | **48–49** | 64–67 | 66–67 |
+| BEGIN, read a row, COMMIT | 18.1–18.8 | 18.2–18.8 | 19.5–20.7 |
+| allocations for a row, for 1000 rows | **2, 2** | 3, 37 | 9, 43 |
+
+"As text" has the value in the SQL and no parameters. qbuem-db prepares that by itself from the
+second time on; with libpq it is up to you.
+
+**MariaDB 10.11**
+
+| | qbuem-db | libmysqlclient † | Boost.MySQL |
+|---|---|---|---|
+| a row by its key, prepared | 15.0–15.9 | **14.0–14.4** | 17.8–20.4 |
+| the same as text | 17.9–18.5 | **17.0–17.4** | 21.0–21.4 |
+| 1000 rows, prepared | **160–167** | 169–198 | 209–218 |
+| a text of 100 KB | 32.9–34.8 | 32.5–34.2 | 39.8–41.2 |
+| BEGIN, read a row, COMMIT | 24.8–25.2 | **23.8–24.6** | |
+| 8 connections, one thread, queries a second | 105–107 K | | 106–108 K |
+| allocations for a row, for 1000 rows | **3, 3** | 16, 16 | 15, 271 |
+
+The round trip that is saved for a transaction does not show here, where it costs next to nothing.
+
+**Redis 7**
+
+| | qbuem-db | hiredis † | Boost.Redis |
+|---|---|---|---|
+| GET, µs | 4.0 | 4.1 | 6.2 |
+| 50 coroutines at once, GETs a second | **1.85 M** | 1.06 M | 0.91 M |
+| 100 commands at once, commands a second | **2.1 M** | 1.27 M | 1.83 M |
+| LRANGE of 1000, µs | **61** | 117 | 65 |
+| a text of 100 KB, µs | **16.3** | 21.9 | 20 |
+| allocations for a GET | **1** | 13 | 6 |
+
+**SQLite 3.45**, a file with a write-ahead log, µs
+
+| | qbuem-db | SQLite itself † |
+|---|---|---|
+| a row by its key | 1.2–1.3 | **1.0** |
+| 1000 rows | 146 | **89** |
+| INSERT that commits, median | 30–32 | **4.2** |
+| INSERT that commits, 1 in 1000 is slower than | **248–265** | 4169–4651 |
+
+What may take long goes to another thread, and the way there costs time. In return the reactor
+does not stand still when SQLite moves its log into the file, which is what the last row shows.
+On macOS that row is worse than with SQLite itself: 3.1 ms against 1.6 ms.
+
+**ORM**, with SQLite in memory, so that nothing else takes time, µs
+
+| | qbuem-db | sqlite_orm † | sqlite_orm, prepared by hand † |
+|---|---|---|---|
+| find by key | 1.0 | 3.1–3.2 | **0.5** |
+| 1000 rows with five columns | 334–335 | **289** | |
+| update, in a transaction | 0.7–0.8 | 2.5–2.6 | **0.4** |
+| insert, in a transaction | **0.7–0.8** | 2.2–2.3 | |
+
+Of the 1.0 µs of `find()` the driver takes 0.8–0.9.
+
+## How it is tested
+
+Each driver runs against its real server in CI, on Linux with epoll and with io_uring, built by
+GCC 13 and 14 and Clang 18 on x86-64 and arm64, and once more with AddressSanitizer,
+UndefinedBehaviorSanitizer and ThreadSanitizer. macOS has no servers in CI, so only what needs none
+is tested there. Beyond that
+
+- a proxy cuts connections at random places, and the test then looks whether a committed row is
+  missing, one that was rolled back is there, or an answer belongs to another question;
+- a server that lies sends broken answers of every kind;
+- what comes from a server is fuzzed, for a minute each in CI.
+
+```sh
+eval "$(tool/servers.sh start)"   # PostgreSQL, MySQL, MariaDB and Redis in Docker
+cmake -B build && cmake --build build -j && ctest --test-dir build
+tool/servers.sh stop
 ```
 
-**Requirements**: GCC ≥ 13 / Clang ≥ 17, CMake ≥ 3.20, ninja-build, C compiler (for libpq source build)
+## Changes
+
+[CHANGELOG.md](CHANGELOG.md) says what is different from version 2 and what you have to change.
+License: [Apache 2.0](LICENSE).

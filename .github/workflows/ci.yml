@@ -2,105 +2,116 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ['**']
+    tags-ignore: ['v*']
   pull_request:
-    branches: ["main"]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  STACK_REF: v3.0.0 # of qbuem-stack
 
-# Network-independent unit tests for the security-critical pure logic:
-#   - RESP2 parser (untrusted-server input hardening)
-#   - ORM SQL generator (identifier-injection defense)
-# Both need only qbuem-stack headers (no DB servers / libpq / libmysqlclient), so
-# they compile directly against a checked-out qbuem-stack — fast, and run under
-# GCC 13 (C++23 <expected>) both normally and under ASan+UBSan.
 jobs:
-  unit:
-    name: ${{ matrix.label }}
-    runs-on: ubuntu-24.04
+  # ── Every driver against its real server, warnings are errors ──────────────
+  test:
+    name: Test / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { label: "GCC 13",             flags: "-O2" }
-          - { label: "GCC 13 · ASan+UBSan", flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -g" }
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install deps
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev
-
-      - name: Checkout qbuem-stack (headers)
-        uses: actions/checkout@v6
-        with:
-          repository: qbuem/qbuem-stack
-          path: _stack
-
-      - name: Build & run tests
-        env:
-          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:abort_on_error=1
-        run: |
-          set -e
-          INC="-Isrc -I_stack/include"
-          for t in test_resp_parser test_orm test_placeholders; do
-            echo "::group::$t"
-            g++ -std=c++23 ${{ matrix.flags }} $INC tests/$t.cpp -o $t
-            ./$t
-            echo "::endgroup::"
-          done
-
-  # Integration tests: drive the real SQLite / PostgreSQL / MySQL drivers
-  # end-to-end against live servers (service containers).  Linux uses the epoll
-  # reactor (QBUEM_HAS_IOURING undefined).
-  integration:
-    name: Integration (live DB servers)
-    runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: test
-          POSTGRES_DB: testdb
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-      mysql:
-        image: mysql:8
-        env:
-          MYSQL_ROOT_PASSWORD: test
-          MYSQL_DATABASE: test
-        ports: ["3306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h127.0.0.1 -uroot -ptest"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s --health-timeout 5s --health-retries 12
+          - { name: linux-x86_64 GCC 13,   os: ubuntu-24.04,     cxx: g++-13 }
+          - { name: linux-x86_64 Clang 18, os: ubuntu-24.04,     cxx: clang++-18, flags: "-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" }
+          - { name: linux-aarch64 GCC 14,  os: ubuntu-24.04-arm, cxx: g++-14 }
+          - { name: "ASan + UBSan, leaks", os: ubuntu-24.04-arm, cxx: g++-14, sanitize: asan }
+          - { name: TSan,                  os: ubuntu-24.04-arm, cxx: g++-14, sanitize: tsan }
     env:
-      PG_DSN: "postgresql://postgres:test@127.0.0.1:5432/testdb"
-      MYSQL_DSN: "mysql://root:test@127.0.0.1:3306/test"
-      REDIS_DSN: "redis://127.0.0.1:6379"
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
+      ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1
     steps:
-      - uses: actions/checkout@v6
-      - name: Install dev libraries
-        run: sudo apt-get update -q && sudo apt-get install -y g++-13 libpq-dev libmysqlclient-dev libsqlite3-dev
-      - name: Checkout qbuem-stack
-        uses: actions/checkout@v6
-        with: { repository: qbuem/qbuem-stack, path: _stack }
-      - name: Build & run integration tests
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - name: Install packages
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev libsqlite3-dev ninja-build
+      - name: TSan needs its shadow memory at a fixed place
+        if: matrix.sanitize == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Every header compiles on its own
+        if: ${{ !matrix.sanitize }}
+        run: STACK=_stack tool/check_headers.sh $CXXFLAGS
+      - name: Every example in the documentation compiles
+        if: ${{ !matrix.sanitize }}
+        run: STACK=_stack tool/check_docs.py
+      - run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_DB_WERROR=ON
+          -DQBUEM_DB_SANITIZE=${{ matrix.sanitize }} -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: cmake --build build --parallel 2
+      - name: Start PostgreSQL, MySQL, MariaDB and Redis
+        run: tool/servers.sh start | sed -E "s/^export ([A-Z_]+)='(.*)'$/\1=\2/" >> "$GITHUB_ENV"
+      - name: Test with epoll
+        run: QBUEM_TEST_REACTOR=epoll ctest --test-dir build --output-on-failure --timeout 900
+      - name: Test with io_uring
+        run: QBUEM_TEST_REACTOR=io_uring ctest --test-dir build --output-on-failure --timeout 900
+      - name: Install it and use it, static and shared
+        if: ${{ !matrix.sanitize }}
         run: |
-          set -e
-          INC="-Isrc -I_stack/include -Itests/integration"
-          # Linux reactor sources (epoll fallback — QBUEM_HAS_IOURING not defined).
-          RX="_stack/src/core/reactor.cpp _stack/src/core/dispatcher.cpp _stack/src/core/epoll_reactor.cpp"
-          IT=tests/integration
-          echo "::group::sqlite";     g++-13 -std=c++23 $INC $IT/test_sqlite_integration.cpp     src/qbuem/db/sqlite3_driver.cpp    $RX -lsqlite3      -o it_sqlite && ./it_sqlite;         echo "::endgroup::"
-          echo "::group::postgresql"; g++-13 -std=c++23 $INC $IT/test_postgresql_integration.cpp src/qbuem/db/postgresql_driver.cpp $RX -lpq           -o it_pg     && ./it_pg;             echo "::endgroup::"
-          echo "::group::mysql";      g++-13 -std=c++23 $INC $IT/test_mysql_integration.cpp      src/qbuem/db/mysql_driver.cpp      $RX -lmysqlclient -o it_mysql && ./it_mysql;          echo "::endgroup::"
-          echo "::group::redis";      g++-13 -std=c++23 $INC $IT/test_redis_integration.cpp      src/qbuem/db/redis_client.cpp      $RX               -o it_redis && ./it_redis;          echo "::endgroup::"
+          STACK=_stack tool/test_package.sh -G Ninja
+          STACK=_stack tool/test_package.sh -G Ninja -DBUILD_SHARED_LIBS=ON
+
+  # There is no Docker on these machines: what needs no server is tested.
+  macos:
+    name: Test / macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - uses: maxim-lobanov/setup-xcode@v1
+        with: { xcode-version: latest-stable }
+      - run: brew install -q ninja openssl@3 sqlite
+      - run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_DB_WERROR=ON
+          -DCMAKE_PREFIX_PATH="$(brew --prefix sqlite)" -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: cmake --build build --parallel 2
+      - run: build/tests/qbuem_db_sqlite_test
+      - run: build/tests/qbuem_db_orm_test --gtest_filter='OrmSql.*:Migration.*:*SQLite'
+      - run: build/tests/qbuem_db_mysql_test --gtest_filter='Placeholders.*:Sha1.*:MySqlWire.*:MySqlLiar.*'
+      - run: build/tests/qbuem_db_postgresql_test --gtest_filter='Md5.*:PgWire.*:PgLiar.*'
+      - run: build/tests/qbuem_db_redis_test --gtest_filter='Resp.*:Dsn.*:RedisFake.*'
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18
+      # Without this, Clang 18 gets no std::expected from the library of GCC.
+      - run: CXXFLAGS="-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" CXX=clang++-18 STACK=_stack TIME=60 JOBS=4 fuzz/run_fuzz.sh
+
+  analyze:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev libsqlite3-dev
+      - run: >
+          cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_DB_BUILD_TESTS=OFF
+          -DQBUEM_DB_BUILD_BENCH=OFF -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
