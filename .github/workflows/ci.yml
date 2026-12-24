@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  STACK_REF: refactor/reactor-core # of qbuem-stack; v3.0.0 as soon as it is released
+  STACK_REF: v3.0.0 # of qbuem-stack
 
 jobs:
   # ── Every driver against its real server, warnings are errors ──────────────
