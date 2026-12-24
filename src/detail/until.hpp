@@ -17,8 +17,8 @@ inline constexpr Clock::time_point kNever = Clock::time_point::max();
 
 [[nodiscard]] inline Clock::time_point in_ms(uint32_t ms) { return ms == 0 ? kNever : Clock::now() + std::chrono::milliseconds(ms); }
 
-/// What an operation waits for. Nothing: it is over.
-enum class Need : uint8_t { Nothing = 0, Read = 1, Write = 2, Both = 3 };
+/// What an operation waits for. Nothing: it is over. Turn: it could go on, but others are to have a turn.
+enum class Need : uint8_t { Nothing = 0, Read = 1, Write = 2, Both = 3, Turn = 4 };
 
 /**
  * `co_await Until(op, deadline)` calls `op` now and whenever its socket is ready, until it needs
@@ -31,9 +31,15 @@ enum class Need : uint8_t { Nothing = 0, Read = 1, Write = 2, Both = 3 };
  * With `Op::kKnowsNothing` there is no such promise: the reactor is asked anew each time.
  */
 template <typename Op>
-class [[nodiscard]] Until {
+class [[nodiscard]] Until : Reactor::Soon {
 public:
-  Until(Op op, Clock::time_point deadline) : op_(std::move(op)), deadline_(deadline) {}
+  Until(Op op, Clock::time_point deadline) : op_(std::move(op)), deadline_(deadline) {
+    run_ = [](Soon *s) {
+      auto *self = static_cast<Until *>(s);
+      self->is_queued_ = false;
+      self->turn();
+    };
+  }
   Until(const Until &) = delete;
   Until &operator=(const Until &) = delete;
   ~Until() {
@@ -52,7 +58,7 @@ public:
     }
     handle_ = h;
     reactor_ = r;
-    if (!watch()) {
+    if (!wait()) {
       stop_waiting();
       return false;
     }
@@ -70,7 +76,12 @@ public:
 private:
   void turn() {
     need_ = op_(true);
-    if (need_ == Need::Nothing || !watch()) end(error_);
+    if (need_ == Need::Nothing || !wait()) end(error_);
+  }
+  bool wait() {
+    if (need_ != Need::Turn) return watch();
+    if (!std::exchange(is_queued_, true)) reactor_->run_next_turn(this);
+    return true;
   }
   /// Have the reactor watch for what is needed, and for nothing else.
   bool watch() {
@@ -100,6 +111,7 @@ private:
   }
   void stop_waiting() {
     unwatch(3);
+    if (std::exchange(is_queued_, false)) reactor_->cancel_soon(this);
     if (timer_ >= 0) (void)reactor_->unregister_timer(std::exchange(timer_, -1));
     reactor_ = nullptr;
   }
@@ -118,6 +130,7 @@ private:
   int timer_ = -1;
   Need need_ = Need::Nothing;
   uint8_t watched_ = 0;
+  bool is_queued_ = false;
 };
 
 } // namespace qbuem::db::detail

@@ -1,1062 +1,1371 @@
-#include "mysql_driver.hpp"
-#include "db_error.hpp"
-#include "sql_placeholders.hpp"
+#include <qbuem/db/mysql_driver.hpp>
 
-#include <mysql/mysql.h>
-#include <qbuem/core/task.hpp>
-#include <qbuem/db/driver.hpp>
-#include <qbuem/db/value.hpp>
+#include "detail/dsn.hpp"
+#include "detail/mysql_wire.hpp"
+#include "detail/placeholders.hpp"
+#include "detail/sha1.hpp"
+#include "detail/statement_cache.hpp"
+#include "detail/until.hpp"
 
-#include <atomic>
-#include <charconv>
-#include <chrono>
-#include <memory>
-#include <type_traits>
-#include <utility>
-#include <mutex>
-#include <queue>
+#include <qbuem/core/cancel.hpp>
+#include <qbuem/core/transport.hpp>
+#include <qbuem/crypto/sha256.hpp>
+#include <qbuem/db/connection_pool.hpp>
+#include <qbuem/db/sql_placeholders.hpp>
+#include <qbuem/net/dns.hpp>
+#include <qbuem/net/tcp_stream.hpp>
+#include <qbuem/net/unix_socket.hpp>
+#ifdef QBUEM_DB_HAS_TLS
+#include <qbuem/transport/tls_transport.hpp>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#endif
+
+#include <cerrno>
+#include <cmath>
+#include <optional>
 #include <string>
-#include <string_view>
+#include <sys/socket.h>
+#include <utility>
 #include <vector>
 
-using namespace qbuem;
-using namespace qbuem::db;
-
-namespace qbuem_routine {
+namespace qbuem::db {
 namespace {
 
-// `my_bool` was removed in MySQL 8.0 (MYSQL_BIND::is_null is now `bool*`); derive
-// the element type from the field itself so this builds on old and new client.
-using MyBool = std::remove_pointer_t<decltype(std::declval<MYSQL_BIND>().is_null)>;
+using detail::Need;
+using detail::Until;
+using mysql::Columns;
+using mysql::Got;
 
-// ─── DSN parser ───────────────────────────────────────────────────────────────
+constexpr size_t kStatements = 128;
+constexpr size_t kMostKept = size_t{256} * 1024; ///< Of the memory for a command.
+constexpr size_t kMostUnread = size_t{1024} * 1024; ///< Of rows, for whom the next command waits.
+constexpr size_t kMostInATurn = size_t{1024} * 1024; ///< To read, before the others of the thread are asked.
+constexpr uint32_t kGraceMs = 1000;              ///< For the server, to report the time-out itself.
+constexpr int kSendFlags = MSG_DONTWAIT
+#ifdef MSG_NOSIGNAL
+                           | MSG_NOSIGNAL
+#endif
+    ;
 
-struct MysqlDsn {
-    std::string user;
-    std::string password;
-    std::string host;
-    uint16_t    port{3306};
-    std::string dbname;
-    bool        use_ssl{false};
+DbError error_of(uint16_t code, DbError otherwise) noexcept {
+  switch (code) {
+  case 1213: return DbError::Deadlock;
+  case 1020: return DbError::SerializationFailure; // MariaDB: the row has changed since the snapshot
+  case 1205:
+  case 3572: return DbError::LockTimeout; // NOWAIT
+  case 1317:
+  case 1969:
+  case 3024: return DbError::StatementTimeout;
+  case 1062:
+  case 1169:
+  case 1586: return DbError::UniqueViolation;
+  case 1216:
+  case 1217:
+  case 1451:
+  case 1452: return DbError::ForeignKeyViolation;
+  case 1048:
+  case 1364: return DbError::NotNullViolation;
+  case 3819:
+  case 4025: return DbError::CheckViolation;
+  case 1044:
+  case 1045:
+  case 1698:
+  case 3118: return DbError::AuthenticationFailed;
+  case 1053:
+  case 1153: // the server does not read on after a packet that is too large
+  case 1927:
+  case 3169:
+  case 4031: return DbError::ConnectionLost;
+  default: return otherwise;
+  }
+}
+
+struct Prepared {
+  std::string sql;
+  detail::Placeholders text; ///< What the server gets, if there was a $1 to replace.
+  std::shared_ptr<const Columns> columns;
+  uint32_t id = 0;
+  uint16_t parameters = 0;
+  bool is_ready = false; ///< The server knows it.
+  bool is_read = false;  ///< `text` is what it should be.
+  std::vector<bool> were_numbers; ///< The parameters of the last time.
+};
+using PreparedPtr = std::shared_ptr<Prepared>;
+
+class Rows;
+
+/// One connection with the server, and what is under way on it.
+struct Session {
+  Session(TcpStream t, uint32_t timeout_ms, size_t statement_cache)
+      : tcp(std::move(t)), fd(tcp.fd()), timeout(timeout_ms == 0 ? 0 : timeout_ms + kGraceMs), statements(statement_cache) {}
+  Session(const Session &) = delete;
+  Session &operator=(const Session &) = delete;
+  ~Session() {
+    if (!is_lost && !is_running && answer.is_over()) command('\x01'); // or the server counts it as an accident
+    writing.reset();
+    leave_thread();
+  }
+
+  TcpStream tcp; ///< Or a Unix socket: the same calls do for it.
+  int fd;        ///< Of `tcp`, or of `secure` that has taken it over.
+  std::unique_ptr<ITransport> secure; ///< TLS
+  std::optional<Step<Result<size_t>>> writing; ///< A write with TLS that has to wait.
+  uint32_t timeout;
+  uint64_t read_ticket = 0;
+  uint64_t write_ticket = 0;
+  std::string out;
+  size_t sent = 0;
+  size_t at = 0; ///< Where the command begins in `out`, after others that have no answer.
+  uint8_t parts = 1; ///< Packets that the command consists of. The answer goes on counting.
+  mysql::Answer answer;
+  std::error_code broken;  ///< Of the socket.
+  bool is_empty = false;   ///< The socket was, after the last read, and the reactor has watched it since.
+  bool is_running = false; ///< A coroutine waits for an answer.
+  bool is_lost = false;
+  bool is_maria = false;
+  // A transaction that `begin()` has made and nobody has ended.
+  bool in_ours = false;
+  bool is_doubtful = false;   ///< A statement has failed: is the transaction still there?
+  bool is_undone = false;     ///< It is not.
+  bool was_committed = false; ///< By a statement like CREATE. Another one has to begin.
+  bool owes_rollback = false;
+  bool is_rolling_back = false; ///< The answer that nobody has read is the one to that.
+  std::optional<IsolationLevel> level;
+  Rows *open = nullptr; ///< Whoever is still to get the rest of the answer.
+  detail::StatementCache<Prepared> statements;
+  std::shared_ptr<const Columns> columns; ///< Of the last query that was sent as text.
+  std::vector<uint32_t> closing; ///< Statements that the server can forget.
+  std::string error;
+
+  void leave_thread() noexcept {
+    if (Reactor *r = Reactor::current(); r != nullptr && (read_ticket != 0 || write_ticket != 0)) r->forget(fd);
+    read_ticket = write_ticket = 0;
+    is_empty = false;
+    if (secure != nullptr) secure->leave_reactor();
+  }
+  [[nodiscard]] bool in_transaction() const noexcept { return in_ours || (answer.status & mysql::kInTransaction) != 0; }
+  /// There is an answer nobody waits for. It has to be read before anything else.
+  [[nodiscard]] bool is_unanswered() const noexcept { return !is_running && !answer.is_over(); }
+  [[nodiscard]] ConnectionState state() const noexcept {
+    if (is_lost) return ConnectionState::Closed;
+    if (is_unanswered() && is_rolling_back) return ConnectionState::Idle; // the next one reads a few bytes first
+    if (is_running || (is_unanswered() && !answer.has_all())) return ConnectionState::Active;
+    return owes_rollback || in_transaction() ? ConnectionState::Transaction : ConnectionState::Idle;
+  }
+
+  /// Give up. Whoever holds the other end notices, and nothing that arrives late is mixed up.
+  void lose(std::string_view why) {
+    if (!why.empty()) error = why;
+    is_lost = true;
+    if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+  }
+  std::error_code lost(std::error_code e = {}) {
+    if (e == std::errc::timed_out) {
+      lose("no answer in time");
+      return DbError::StatementTimeout;
+    }
+    if (!is_lost) lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
+    return DbError::ConnectionLost;
+  }
+  /// After Got::Error or Got::Garbage.
+  std::error_code fail(DbError otherwise) {
+    if (answer.code == 0) {
+      lose("protocol error: " + answer.text);
+      return DbError::ConnectionLost;
+    }
+    error = answer.text;
+    const DbError e = answer.is_out_of_turn ? DbError::ConnectionLost : error_of(answer.code, otherwise);
+    if (e == DbError::ConnectionLost) lose({});
+    is_doubtful = is_doubtful || in_ours;
+    if (e == DbError::Deadlock) is_undone = in_ours;
+    return e;
+  }
+  /// After Got::Ok.
+  void succeed() noexcept {
+    if (in_ours && answer.is_over()) was_committed = (answer.status & mysql::kInTransaction) == 0;
+  }
+
+  // ── Commands ───────────────────────────────────────────────────────────────
+
+  void begin() {
+    out.clear();
+    if (out.capacity() > kMostKept) out.shrink_to_fit();
+    for (const uint32_t id : closing) { // there is no answer to these
+      const size_t head = mysql::begin_packet(out);
+      out += '\x19';
+      mysql::store(out, id);
+      (void)mysql::end_packet(out, head);
+    }
+    closing.clear();
+    at = mysql::begin_packet(out);
+  }
+  void end(bool prepare = false) {
+    parts = mysql::end_packet(out, at);
+    send(prepare);
+  }
+  void send(bool prepare = false) {
+    sent = 0;
+    is_rolling_back = false;
+    answer.code = 0;
+    answer.expect(parts, prepare);
+    (void)flush();
+  }
+  void command(char what, std::string_view text = {}) {
+    begin();
+    out += what;
+    out += text;
+    end(what == '\x16');
+  }
+
+  /// Send what the socket takes. False if it is full. With TLS see `send_secure()`.
+  bool flush() {
+    while (sent < out.size() && !writing) {
+      if (secure != nullptr) {
+        auto w = secure->write(std::as_bytes(std::span(out).subspan(sent)));
+        if (!w.await_ready()) {
+          writing.emplace(std::move(w));
+          return true;
+        }
+        took(w.await_resume());
+        continue;
+      }
+      const ssize_t n = ::send(fd, out.data() + sent, out.size() - sent, kSendFlags);
+      if (n >= 0) took(static_cast<size_t>(n));
+      else if (qbuem::detail::would_block(errno)) return false;
+      else if (errno != EINTR) took(std::unexpected(std::error_code(errno, std::system_category())));
+    }
+    return true;
+  }
+  void took(const Result<size_t> &n) noexcept {
+    if (n) {
+      sent += *n;
+      return;
+    }
+    broken = n.error(); // the server may have said why before
+    is_empty = false;
+    sent = out.size();
+  }
+};
+using SessionPtr = std::shared_ptr<Session>;
+
+/// Send the rest of the command, and read until there is a packet.
+class Exchange {
+public:
+  static constexpr bool kKnowsNothing = false;
+  /// @param beyond So many bytes are here already, and are not enough.
+  explicit Exchange(Session &s, size_t beyond = 0) noexcept : s_(&s), beyond_(beyond) {}
+  [[nodiscard]] int fd() const noexcept { return s_->fd; }
+  uint64_t &ticket(EventType t) noexcept { return t == EventType::Read ? s_->read_ticket : s_->write_ticket; }
+
+  Need operator()(bool event) {
+    const Need more = s_->flush() ? Need::Read : Need::Both;
+    size_t taken = 0;
+    while (!s_->answer.in.has_next() || s_->answer.in.unread().size() <= beyond_) {
+      if (taken >= kMostInATurn) return Need::Turn;
+      if (!event && s_->is_empty && is_watched()) return more;
+      event = false;
+      const auto room = s_->answer.in.room();
+      const bool watched = is_watched();
+      const ssize_t n = s_->secure != nullptr ? read_secure(room) : ::recv(s_->fd, room.data(), room.size(), MSG_DONTWAIT);
+      if (n > 0) {
+        taken += static_cast<size_t>(n);
+        s_->answer.in.received(static_cast<size_t>(n), static_cast<size_t>(n) == room.size());
+        s_->is_empty = watched && s_->secure == nullptr && static_cast<size_t>(n) < room.size();
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && qbuem::detail::would_block(errno) && !s_->broken) {
+        return more;
+      } else {
+        if (!s_->broken) s_->broken = n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code(errno, std::system_category());
+        return Need::Nothing;
+      }
+    }
+    return Need::Nothing;
+  }
+
+private:
+  [[nodiscard]] bool is_watched() const noexcept {
+    Reactor *r = Reactor::current();
+    return r != nullptr && s_->read_ticket != 0 && r->is_watching(s_->fd, EventType::Read, s_->read_ticket);
+  }
+  /// In the way of recv().
+  ssize_t read_secure(std::span<char> room) {
+    qbuem::detail::t_immediate_io = 0; // it would say "not now" after many: we count ourselves
+    auto now = s_->secure->read(std::as_writable_bytes(room));
+    if (!now.await_ready()) { // OpenSSL has seen EAGAIN. The task has not begun.
+      errno = EAGAIN;
+      return -1;
+    }
+    const auto n = now.await_resume();
+    if (n) return static_cast<ssize_t>(*n);
+    s_->broken = n.error();
+    errno = EPROTO;
+    return -1;
+  }
+  Session *s_;
+  size_t beyond_;
 };
 
-static MysqlDsn parse_dsn(std::string_view dsn) {
-    MysqlDsn result;
+/// Held while a coroutine uses the session.
+class Running {
+public:
+  explicit Running(Session &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)) {}
+  Running(const Running &) = delete;
+  Running &operator=(const Running &) = delete;
+  ~Running() { s_.is_running = was_; }
 
-    if (dsn.starts_with("mysql://"))    dsn.remove_prefix(8);
-    else if (dsn.starts_with("mariadb://")) dsn.remove_prefix(10);
+private:
+  Session &s_;
+  bool was_;
+};
 
-    // ssl option
-    if (auto pos = dsn.find('?'); pos != std::string_view::npos) {
-        auto opts = dsn.substr(pos + 1);
-        dsn       = dsn.substr(0, pos);
-        if (opts.find("ssl=true") != std::string_view::npos) result.use_ssl = true;
+/// Wait until TLS has sent the command. Nothing can be read before that.
+Task<std::error_code> send_secure(Session &s) {
+  struct Guard { // destroyed half-way: a part of a record may be missing
+    ~Guard() {
+      if (session != nullptr) session->lose("given up while sending");
     }
+    Session *session;
+  } guard{&s};
+  while (s.writing) {
+    Result<size_t> n;
+    if (s.timeout == 0) n = co_await *s.writing;
+    else n = co_await with_timeout(std::move(*s.writing), std::chrono::milliseconds(s.timeout));
+    s.writing.reset();
+    if (!n) co_return n.error();
+    s.took(n);
+    (void)s.flush();
+  }
+  guard.session = nullptr;
+  co_return std::error_code{};
+}
+[[nodiscard]] bool must_send(const Session &s) noexcept { return s.writing.has_value(); }
 
-    // user:pass@
-    if (auto at = dsn.find('@'); at != std::string_view::npos) {
-        auto user_info = dsn.substr(0, at);
-        dsn = dsn.substr(at + 1);
-        if (auto colon = user_info.find(':'); colon != std::string_view::npos) {
-            result.user     = std::string(user_info.substr(0, colon));
-            result.password = std::string(user_info.substr(colon + 1));
+/// Until something has come. An error means that the time is up; `take()` tells about others.
+auto more(Session &s, size_t beyond = 0) { return Until(Exchange(s, beyond), detail::in_ms(s.timeout)); }
+
+/// `Answer::next()`, and `Garbage` also if the connection has ended.
+Got take(Session &s) {
+  const Got g = s.answer.next();
+  if (g == Got::Nothing && s.broken) {
+    (void)s.lost();
+    return Got::Garbage;
+  }
+  return g;
+}
+std::error_code failure(Session &s, DbError otherwise) { return s.is_lost ? std::error_code(DbError::ConnectionLost) : s.fail(otherwise); }
+
+/// Take what has come of an answer that nobody wants. True if that was all.
+bool skip_answer(Session &s) {
+  while (!s.answer.is_over()) {
+    switch (take(s)) {
+    case Got::Nothing: return false;
+    case Got::Prepared: s.closing.push_back(s.answer.statement); break;
+    case Got::Ok: s.succeed(); break;
+    case Got::Error:
+    case Got::Garbage: (void)failure(s, DbError::QueryFailed); break;
+    default: break;
+    }
+    if (s.is_lost) return true;
+  }
+  return true;
+}
+Task<std::error_code> skip(Session &s) {
+  Running running(s);
+  if (must_send(s))
+    if (const auto e = co_await send_secure(s)) co_return s.lost(e);
+  while (!skip_answer(s))
+    if (const auto e = co_await more(s)) co_return s.lost(e);
+  s.is_rolling_back = false;
+  if (s.is_lost) co_return DbError::ConnectionLost;
+  co_return std::error_code{};
+}
+
+/// Wait for the answer to a command that has no rows, and has been sent.
+Task<std::error_code> finish(Session &s, DbError otherwise) {
+  Running running(s);
+  if (must_send(s))
+    if (const auto e = co_await send_secure(s)) co_return s.lost(e);
+  while (true) {
+    switch (take(s)) {
+    case Got::Nothing:
+      if (const auto e = co_await more(s)) co_return s.lost(e);
+      continue;
+    case Got::Error:
+    case Got::Garbage: co_return failure(s, otherwise);
+    default: break;
+    }
+    if (s.answer.is_over()) co_return std::error_code{};
+  }
+}
+
+[[nodiscard]] bool needs_tidying(const Session &s) noexcept {
+  return s.is_unanswered() || s.open != nullptr || s.owes_rollback || s.is_undone || s.is_doubtful || s.was_committed;
+}
+Task<std::error_code> read_on(Session &s);
+
+/// Whatever has to be done before the session can take a command.
+/// @param ends_ours The command ends the transaction: another one is not begun for it.
+Task<std::error_code> tidy(Session &s, bool ends_ours = false) {
+  if (s.open != nullptr)
+    if (const auto e = co_await read_on(s)) co_return e;
+  if (s.is_unanswered())
+    if (const auto e = co_await skip(s)) co_return e;
+  if (std::exchange(s.owes_rollback, false)) {
+    s.in_ours = s.is_doubtful = s.is_undone = s.was_committed = false;
+    s.command('\x03', "ROLLBACK");
+    if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
+  }
+  if (s.is_doubtful && !s.is_undone) {
+    const uint16_t why = s.answer.code;
+    std::string text = s.error;
+    s.command('\x0e'); // a ping: the answer tells whether there is a transaction
+    if (const auto e = co_await finish(s, DbError::ConnectionLost)) co_return e;
+    s.error = std::move(text);
+    s.is_doubtful = false;
+    const bool is_there = (s.answer.status & mysql::kInTransaction) != 0;
+    // Those undo it, if they do that much. Others have committed before they failed, such as a CREATE.
+    if (!is_there && (why == 1205 || why == 1020)) s.is_undone = true;
+    s.was_committed = !is_there && !s.is_undone;
+  }
+  if (s.is_undone) {
+    if (ends_ours) co_return std::error_code{};
+    s.error = "the transaction was undone by an error before";
+    co_return DbError::TransactionFailed;
+  }
+  if (s.was_committed && !ends_ours) {
+    s.command('\x03', "START TRANSACTION");
+    if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
+    s.was_committed = false;
+  }
+  co_return std::error_code{};
+}
+std::error_code usable(const Session &s) noexcept {
+  if (s.is_lost) return DbError::ConnectionLost;
+  if (s.is_running) return DbError::Busy;
+  return {};
+}
+
+class Rows final : public IResultSet {
+  class Row final : public IRow {
+  public:
+    [[nodiscard]] uint16_t column_count() const noexcept override { return static_cast<uint16_t>(row.values.size()); }
+    [[nodiscard]] std::string_view column_name(uint16_t i) const noexcept override { return row.columns->name(i); }
+    [[nodiscard]] Value get(uint16_t i) const noexcept override { return i < row.values.size() ? row.values[i] : Value(); }
+    [[nodiscard]] Value get(std::string_view name) const noexcept override {
+      for (uint16_t i = 0; i < column_count(); ++i)
+        if (column_name(i) == name) return row.values[i];
+      return null;
+    }
+    mysql::RowValues row;
+  };
+
+public:
+  Rows(SessionPtr s, std::shared_ptr<const Columns> columns, bool is_binary) : s_(std::move(s)), is_binary_(is_binary) {
+    row_.row.set(std::move(columns));
+    s_->open = this;
+  }
+  Rows(const Rows &) = delete;
+  Rows &operator=(const Rows &) = delete;
+  ~Rows() override {
+    if (!is_attached()) return;
+    s_->open = nullptr;
+    s_->answer.in.unpin();
+    // Often all of it is here already. If not, the next command on this connection has to read it.
+    if (!s_->is_running) (void)skip_answer(*s_);
+  }
+
+  Step<const IRow *> next() override {
+    if (is_over_) return static_cast<const IRow *>(nullptr);
+    if (is_attached() && s_->is_running) {
+      error_ = DbError::Busy;
+      return static_cast<const IRow *>(nullptr);
+    }
+    if (const auto r = pull()) return *r;
+    return wait(this);
+  }
+  [[nodiscard]] std::error_code error() const noexcept override { return error_; }
+  [[nodiscard]] uint64_t affected_rows() const noexcept override { return count_; }
+  [[nodiscard]] uint64_t last_insert_id() const noexcept override { return 0; }
+
+  /// Another thread may use the session next.
+  void let_go() {
+    if (!detach()) lose(DbError::ConnectionLost);
+  }
+  /// The session is needed for something else. True if these rows can do without it.
+  bool detach() {
+    if (!s_->answer.has_all()) return false;
+    own_ = std::make_unique<mysql::Answer>(std::move(s_->answer));
+    s_->answer = mysql::Answer{};
+    s_->answer.has_eof = own_->has_eof;
+    s_->answer.status = own_->status; // of the last command: nothing has changed since
+    s_->open = nullptr;
+    return true;
+  }
+  void lose(std::error_code e) noexcept {
+    error_ = e;
+    if (is_attached()) s_->open = nullptr;
+    is_over_ = true;
+  }
+
+private:
+  [[nodiscard]] bool is_attached() const noexcept { return own_ == nullptr && !is_over_; }
+
+  /// The next row, null at the end, or nothing if more has to come.
+  std::optional<const IRow *> pull() {
+    mysql::Answer &a = own_ != nullptr ? *own_ : s_->answer;
+    while (true) {
+      const Got g = own_ != nullptr ? a.next() : take(*s_);
+      switch (g) {
+      case Got::Nothing:
+        if (own_ == nullptr) return std::nullopt;
+        return end();
+      case Got::Row:
+        if (is_first_) {
+          ++count_;
+          if (is_binary_ ? row_.row.read_binary(a.payload) : row_.row.read_text(a.payload)) return &row_;
+          if (own_ == nullptr) s_->lose("protocol error: a row that is none");
+          error_ = DbError::ConnectionLost;
+          return end();
+        }
+        break; // of another result
+      case Got::Ok:
+        is_first_ = false;
+        if (own_ == nullptr) s_->succeed();
+        if (a.is_over()) return end();
+        break;
+      case Got::Error:
+      case Got::Garbage:
+        error_ = own_ == nullptr ? failure(*s_, DbError::QueryFailed) : std::error_code(error_of(a.code, DbError::QueryFailed));
+        return end();
+      default: break;
+      }
+    }
+  }
+  const IRow *end() noexcept {
+    if (is_attached()) {
+      s_->open = nullptr;
+      s_->answer.in.unpin();
+    }
+    is_over_ = true;
+    return nullptr;
+  }
+  static Task<const IRow *> wait(Rows *self) {
+    const SessionPtr s = self->s_;
+    Running running(*s);
+    while (true) {
+      if (const auto e = co_await more(*s)) {
+        self->lose(s->lost(e));
+        co_return nullptr;
+      }
+      if (const auto r = self->pull()) co_return *r;
+    }
+  }
+
+  SessionPtr s_;
+  std::unique_ptr<mysql::Answer> own_; ///< The rest of the answer, if the session went on without us.
+  Row row_;
+  std::error_code error_;
+  uint64_t count_ = 0;
+  bool is_binary_;
+  bool is_first_ = true;
+  bool is_over_ = false;
+};
+
+/// Another command is to begin while somebody still holds the rows of the last. They must not
+/// disappear: they are kept for them, but not without end. Beyond that it is the new command that fails.
+Task<std::error_code> read_on(Session &s) {
+  Running running(s);
+  s.answer.in.pin(); // the row that was returned last
+  while (s.open != nullptr && !s.open->detach()) {
+    if (s.answer.in.unread().size() > kMostUnread) {
+      s.error = "the rows of the last query have not all been read";
+      co_return DbError::Busy;
+    }
+    std::error_code e = co_await more(s, s.answer.in.unread().size());
+    if (!e) e = s.broken;
+    if (e) {
+      const auto lost = s.lost(e);
+      if (s.open != nullptr) s.open->lose(lost);
+      co_return lost;
+    }
+  }
+  s.answer.in.unpin();
+  co_return std::error_code{};
+}
+
+enum class Want : uint8_t { Rows, Count };
+struct Outcome {
+  std::unique_ptr<IResultSet> rows;
+  uint64_t count = 0;
+  uint64_t last_id = 0;
+};
+
+/// The result of a statement that gives no rows.
+class NoRows final : public IResultSet {
+public:
+  NoRows(uint64_t affected, uint64_t last_id) noexcept : affected_(affected), last_id_(last_id) {}
+  Step<const IRow *> next() override { return static_cast<const IRow *>(nullptr); }
+  [[nodiscard]] uint64_t affected_rows() const noexcept override { return affected_; }
+  [[nodiscard]] uint64_t last_insert_id() const noexcept override { return last_id_; }
+
+private:
+  uint64_t affected_;
+  uint64_t last_id_;
+};
+
+/// COM_STMT_EXECUTE without its head.
+void put_execute(std::string &out, const Prepared &p, std::span<const Value> params) {
+  out += '\x17';
+  mysql::store(out, p.id);
+  out.append("\0\1\0\0\0", 5); // no cursor, once
+  mysql::put_parameters(out, params, p.text.order);
+}
+
+/// Have the server prepare it.
+Task<std::error_code> prepare_now(Session &s, Prepared &p, DbError otherwise) {
+  Running running(s);
+  s.command('\x16', p.text.order.empty() ? p.sql : p.text.sql);
+  if (must_send(s))
+    if (const auto e = co_await send_secure(s)) co_return s.lost(e);
+  while (true) {
+    switch (take(s)) {
+    case Got::Nothing:
+      if (const auto e = co_await more(s)) co_return s.lost(e);
+      break;
+    case Got::Prepared:
+      p.id = s.answer.statement;
+      p.parameters = s.answer.parameters;
+      p.is_ready = true;
+      co_return std::error_code{};
+    default: co_return failure(s, otherwise);
+    }
+  }
+}
+
+/// Whether there is a value for each placeholder.
+bool fits(Session &s, const Prepared &p, size_t given) {
+  size_t needed = p.parameters;
+  if (!p.text.order.empty()) needed = size_t{*std::ranges::max_element(p.text.order)} + 1;
+  else if (!p.is_ready) return true; // it is not known yet
+  if (needed == given) return true;
+  s.error = "the statement has " + std::to_string(needed) + " parameters, and " + std::to_string(given) + " were given";
+  return false;
+}
+
+/// MySQL gives a parameter the type of its first value if nothing else tells, as in SELECT ?. From
+/// then on a text would be made a number, and most are 0. The statement has to be prepared again.
+void mind_types(Session &s, Prepared &p, std::span<const Value> params) {
+  if (s.is_maria) return; // it looks at the types each time
+  bool has_changed = false;
+  p.were_numbers.resize(params.size());
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (params[i].is_null()) continue;
+    const bool is_text = params[i].is<std::string_view>() || params[i].is<BufferView>();
+    has_changed = has_changed || (is_text && p.were_numbers[i]);
+    p.were_numbers[i] = !is_text;
+  }
+  if (!has_changed || !p.is_ready) return;
+  s.closing.push_back(p.id);
+  p.is_ready = false;
+}
+
+/// The statement out of the cache, or a new one. Null if its placeholders cannot be.
+PreparedPtr prepared(Session &s, std::string_view sql) {
+  PreparedPtr p;
+  if (s.statements.is_on()) {
+    p = s.statements.get(sql, [&s](const Prepared &old) {
+      if (old.is_ready) s.closing.push_back(old.id);
+    });
+  } else {
+    p = std::make_shared<Prepared>();
+    p->sql = sql;
+  }
+  if (p->is_read) return p;
+  if (!detail::Placeholders::rewrite(sql, (s.answer.status & mysql::kNoBackslashEscapes) == 0, p->text)) return nullptr;
+  if (p->text.order.empty()) p->text.sql = {}; // it is the same
+  p->is_read = true;
+  return p;
+}
+
+/// The answer to a statement that has been sent.
+Task<Result<Outcome>> receive(SessionPtr s, PreparedPtr p, Want want) {
+  Running running(*s);
+  if (must_send(*s))
+    if (const auto e = co_await send_secure(*s)) co_return std::unexpected(s->lost(e));
+  std::shared_ptr<const Columns> columns;
+  Outcome all;
+  bool has_result = false;
+  bool is_again = false;
+  while (true) {
+    switch (take(*s)) {
+    case Got::Nothing:
+      if (const auto e = co_await more(*s)) co_return std::unexpected(s->lost(e));
+      break;
+    case Got::Columns: {
+      auto &known = p != nullptr ? p->columns : s->columns;
+      if (known == nullptr || known->definitions != s->answer.definitions) known = mysql::columns_of(s->answer.definitions);
+      columns = known;
+      if (columns == nullptr) {
+        s->lose("protocol error: a column that is none");
+        co_return std::unexpected(make_error_code(DbError::ConnectionLost));
+      }
+      if (want == Want::Rows && !has_result) {
+        all.rows = std::make_unique<Rows>(s, std::move(columns), p != nullptr);
+        co_return all;
+      }
+      break;
+    }
+    case Got::Row:
+      if (!has_result) ++all.count;
+      break;
+    case Got::Ok:
+      s->succeed();
+      if (!has_result && columns == nullptr) all.count = s->answer.affected;
+      if (!has_result) all.last_id = s->answer.last_id;
+      has_result = true;
+      if (!s->answer.is_over()) break;
+      if (want == Want::Rows) all.rows = std::make_unique<NoRows>(all.count, all.last_id);
+      co_return all;
+    case Got::Error:
+      // Somebody has thrown the statement away, or its table has changed: the server says so before it does anything.
+      if (p != nullptr && !is_again && (s->answer.code == 1243 || s->answer.code == 1615)) {
+        is_again = true;
+        if (s->answer.code == 1615) s->closing.push_back(p->id);
+        std::string command = s->out.substr(s->at);
+        const uint8_t parts = s->parts;
+        if (const auto e = co_await prepare_now(*s, *p, DbError::QueryFailed)) co_return std::unexpected(e);
+        std::string id;
+        mysql::store(id, p->id);
+        s->out = std::move(command.replace(5, 4, id)); // after the head and the kind of the command
+        s->at = 0;
+        s->parts = parts;
+        s->send();
+        if (must_send(*s))
+          if (const auto e = co_await send_secure(*s)) co_return std::unexpected(s->lost(e));
+        break;
+      }
+      [[fallthrough]];
+    default: co_return std::unexpected(failure(*s, DbError::QueryFailed));
+    }
+  }
+}
+
+/// A statement that something has to be done for first.
+/// @param text The SQL, or if there is a `p` what `put_execute()` has made, with an id that may be wrong.
+Task<Result<Outcome>> run_later(SessionPtr s, PreparedPtr p, std::string text, size_t given, Want want) {
+  if (needs_tidying(*s))
+    if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+  if (p == nullptr) {
+    s->command('\x03', text);
+    co_return co_await receive(s, p, want);
+  }
+  if (!p->is_ready)
+    if (const auto e = co_await prepare_now(*s, *p, DbError::QueryFailed)) co_return std::unexpected(e);
+  std::error_code wrong;
+  if (fits(*s, *p, given)) {
+    std::string id;
+    mysql::store(id, p->id);
+    s->begin();
+    s->out += text.replace(1, 4, id);
+    s->end();
+  } else {
+    wrong = DbError::InvalidArgument;
+  }
+  if (!s->statements.is_on() && p.use_count() == 1) s->closing.push_back(p->id); // when this is over
+  if (wrong) co_return std::unexpected(wrong);
+  co_return co_await receive(s, p, want);
+}
+
+/// @param p Of an IStatement. For others it is looked up.
+Task<Result<Outcome>> run(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> params, Want want, std::error_code &error) {
+  const auto wrong = [&](std::string why) {
+    s->error = std::move(why);
+    error = DbError::InvalidArgument;
+    return Task<Result<Outcome>>(nullptr);
+  };
+  error = usable(*s);
+  if (error) return Task<Result<Outcome>>(nullptr);
+  if (params.size() > UINT16_MAX) return wrong("more than 65535 parameters");
+  for (const Value &v : params)
+    if (v.is<double>() && !std::isfinite(v.get<double>())) return wrong("there is no NaN and no infinity in MySQL");
+  if (p == nullptr && !params.empty()) {
+    p = prepared(*s, sql);
+    if (p == nullptr) return wrong("wrong placeholders");
+  }
+  if (p != nullptr && !fits(*s, *p, params.size())) return wrong(std::move(s->error));
+  if (p != nullptr) mind_types(*s, *p, params);
+  const bool later = needs_tidying(*s) || (p != nullptr && !p->is_ready);
+  if (p == nullptr) {
+    if (later) return run_later(s, nullptr, std::string(sql), 0, want);
+    s->command('\x03', sql);
+  } else {
+    if (later) {
+      std::string text;
+      put_execute(text, *p, params);
+      return run_later(s, std::move(p), std::move(text), params.size(), want);
+    }
+    s->begin();
+    put_execute(s->out, *p, params);
+    s->end();
+  }
+  return receive(s, std::move(p), want);
+}
+
+Step<Result<std::unique_ptr<IResultSet>>> rows_of(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> params) {
+  std::error_code error;
+  auto task = run(s, std::move(p), sql, params, Want::Rows, error);
+  if (error) return Result<std::unique_ptr<IResultSet>>(std::unexpected(error));
+  return [](Task<Result<Outcome>> t) -> Task<Result<std::unique_ptr<IResultSet>>> {
+    auto r = co_await t;
+    if (!r) co_return std::unexpected(r.error());
+    co_return std::move(r->rows);
+  }(std::move(task));
+}
+Step<Result<uint64_t>> count_of(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> params) {
+  std::error_code error;
+  auto task = run(s, std::move(p), sql, params, Want::Count, error);
+  if (error) return Result<uint64_t>(std::unexpected(error));
+  return [](Task<Result<Outcome>> t) -> Task<Result<uint64_t>> {
+    auto r = co_await t;
+    if (!r) co_return std::unexpected(r.error());
+    co_return r->count;
+  }(std::move(task));
+}
+
+class MyStatement final : public IStatement {
+public:
+  MyStatement(SessionPtr s, PreparedPtr p) : s_(std::move(s)), p_(std::move(p)) {}
+  MyStatement(const MyStatement &) = delete;
+  MyStatement &operator=(const MyStatement &) = delete;
+  ~MyStatement() override {
+    if (p_.use_count() == 1 && p_->is_ready) s_->closing.push_back(p_->id); // it is not in the cache
+  }
+  Step<Result<std::unique_ptr<IResultSet>>> execute(std::span<const Value> params) override { return rows_of(s_, p_, {}, params); }
+  Step<Result<uint64_t>> execute_dml(std::span<const Value> params) override { return count_of(s_, p_, {}, params); }
+
+private:
+  SessionPtr s_;
+  PreparedPtr p_;
+};
+
+class MyTransaction final : public ITransaction {
+public:
+  explicit MyTransaction(SessionPtr s) : s_(std::move(s)) {}
+  MyTransaction(const MyTransaction &) = delete;
+  MyTransaction &operator=(const MyTransaction &) = delete;
+  ~MyTransaction() override {
+    if (is_over_ || s_->is_lost) return;
+    if (s_->is_running || s_->is_unanswered() || s_->open != nullptr) {
+      s_->owes_rollback = true;
+      return;
+    }
+    // Send it, and leave the few bytes of the answer to whoever is next.
+    forget();
+    s_->command('\x03', "ROLLBACK");
+    s_->is_rolling_back = s_->sent == s_->out.size();
+  }
+
+  Step<Result<void>> commit() override { return end(this, true); }
+  Step<Result<void>> rollback() override { return end(this, false); }
+  Step<Result<void>> savepoint(std::string_view name) override { return named("SAVEPOINT `", name); }
+  Step<Result<void>> rollback_to(std::string_view name) override { return named("ROLLBACK TO SAVEPOINT `", name); }
+  Step<Result<uint64_t>> execute(std::string_view sql, std::span<const Value> params) override {
+    if (is_over_) return Result<uint64_t>(std::unexpected(make_error_code(DbError::TransactionFailed)));
+    return count_of(s_, nullptr, sql, params);
+  }
+
+private:
+  void forget() const noexcept {
+    s_->in_ours = s_->is_doubtful = s_->is_undone = s_->was_committed = false;
+    s_->answer.status &= static_cast<uint16_t>(~mysql::kInTransaction); // if no command follows
+  }
+
+  static Task<Result<void>> end(MyTransaction *self, bool commits) {
+    if (self->is_over_) co_return std::unexpected(make_error_code(DbError::TransactionFailed));
+    const SessionPtr s = self->s_;
+    if (const auto e = usable(*s)) co_return std::unexpected(e);
+    if (needs_tidying(*s))
+      if (const auto e = co_await tidy(*s, true)) co_return std::unexpected(e);
+    const bool undone = s->is_undone;
+    const bool committed = s->was_committed;
+    self->is_over_ = true;
+    self->forget();
+    if (undone && commits) {
+      s->error = "the transaction was undone by an error before";
+      co_return std::unexpected(make_error_code(DbError::TransactionFailed));
+    }
+    if (undone || committed) co_return Result<void>{}; // the server has none
+    s->command('\x03', commits ? "COMMIT" : "ROLLBACK");
+    if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
+    co_return Result<void>{};
+  }
+  Step<Result<void>> named(std::string_view what, std::string_view name) {
+    if (!is_safe_ident(name)) return Result<void>(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    if (is_over_) return Result<void>(std::unexpected(make_error_code(DbError::TransactionFailed)));
+    if (const auto e = usable(*s_)) return Result<void>(std::unexpected(e));
+    return [](SessionPtr s, std::string sql) -> Task<Result<void>> {
+      if (needs_tidying(*s))
+        if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+      s->command('\x03', sql);
+      if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
+      s->succeed();
+      co_return Result<void>{};
+    }(s_, std::string(what).append(name) + '`');
+  }
+
+  SessionPtr s_;
+  bool is_over_ = false;
+};
+
+class MyConnection final : public IConnection {
+public:
+  explicit MyConnection(SessionPtr s) : s_(std::move(s)) {}
+
+  [[nodiscard]] ConnectionState state() const noexcept override { return s_ ? s_->state() : ConnectionState::Closed; }
+
+  Step<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
+    using R = Result<std::unique_ptr<IStatement>>;
+    if (!s_) return R(std::unexpected(make_error_code(DbError::ConnectionLost)));
+    if (const auto e = usable(*s_)) return R(std::unexpected(e));
+    PreparedPtr p = prepared(*s_, sql);
+    if (p == nullptr) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    if (p->is_ready) return R(std::make_unique<MyStatement>(s_, std::move(p)));
+    return [](SessionPtr s, PreparedPtr q) -> Task<R> {
+      if (needs_tidying(*s))
+        if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+      if (const auto e = co_await prepare_now(*s, *q, DbError::PrepareStatementFailed)) co_return std::unexpected(e);
+      co_return std::make_unique<MyStatement>(s, q);
+    }(s_, std::move(p));
+  }
+
+  Step<Result<std::unique_ptr<IResultSet>>> query(std::string_view sql, std::span<const Value> params) override {
+    if (!s_) return Result<std::unique_ptr<IResultSet>>(std::unexpected(make_error_code(DbError::ConnectionLost)));
+    return rows_of(s_, nullptr, sql, params);
+  }
+
+  Step<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel level) override {
+    using R = Result<std::unique_ptr<ITransaction>>;
+    if (!s_) return R(std::unexpected(make_error_code(DbError::ConnectionLost)));
+    if (const auto e = usable(*s_)) return R(std::unexpected(e));
+    if (level > IsolationLevel::Serializable) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    return [](SessionPtr s, IsolationLevel l) -> Task<R> {
+      if (needs_tidying(*s))
+        if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
+      if (s->in_transaction()) { // MySQL would commit it
+        s->error = "there is a transaction already";
+        co_return std::unexpected(make_error_code(DbError::Busy));
+      }
+      if (s->level != l) {
+        static constexpr std::array<std::string_view, 4> kLevels = {"READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"};
+        s->level.reset();
+        s->command('\x03', std::string("SET SESSION TRANSACTION ISOLATION LEVEL ").append(kLevels[static_cast<size_t>(l)]));
+        if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
+        s->level = l;
+      }
+      s->command('\x03', "START TRANSACTION");
+      if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
+      s->in_ours = true;
+      co_return std::make_unique<MyTransaction>(s);
+    }(s_, level);
+  }
+
+  Step<Result<void>> close() override {
+    s_.reset();
+    return Result<void>{};
+  }
+
+  [[nodiscard]] Step<bool> ping() override {
+    if (!s_ || usable(*s_)) return false;
+    return [](SessionPtr s) -> Task<bool> {
+      if (needs_tidying(*s) && co_await tidy(*s)) co_return false;
+      s->command('\x0e');
+      co_return !co_await finish(*s, DbError::ConnectionLost);
+    }(s_);
+  }
+  void rest() noexcept override {
+    if (!s_) return;
+    if (s_->open != nullptr) s_->open->let_go();
+    s_->leave_thread();
+  }
+  [[nodiscard]] std::string_view error_message() const noexcept override { return s_ ? std::string_view(s_->error) : std::string_view{}; }
+
+private:
+  SessionPtr s_;
+};
+
+// ─── Connecting ──────────────────────────────────────────────────────────────
+
+enum class Tls : uint8_t { Disabled, Preferred, Required, Verify };
+
+struct Settings {
+  std::string host = "127.0.0.1";
+  uint16_t port = 3306;
+  std::string socket;
+  std::string user;
+  std::string password;
+  std::string database;
+  std::optional<Tls> tls;
+  bool public_key_retrieval = false;
+  size_t statement_cache = kStatements;
+  uint32_t connect_timeout = 0;
+  uint32_t query_timeout = 0;
+#ifdef QBUEM_DB_HAS_TLS
+  std::optional<TlsContext> context;
+#endif
+
+  static Result<Settings> parse(std::string_view dsn, const PoolConfig &config) {
+    std::string &why = detail::connect_error();
+    const auto fail = [&why](std::string text) {
+      why = std::move(text);
+      return std::unexpected(make_error_code(DbError::InvalidArgument));
+    };
+    const auto d = detail::Dsn::of(dsn, why);
+    if (!d) return std::unexpected(make_error_code(DbError::InvalidArgument));
+    Settings s;
+    if (!d->host.empty()) s.host = d->host;
+    if (d->port != 0) s.port = d->port;
+    s.user = d->user;
+    s.password = d->password;
+    s.database = d->path;
+    std::string ca;
+    for (const auto &[name, value] : d->parameters) {
+      bool ok = true;
+      if (name == "socket") s.socket = value;
+      else if (name == "ca") ca = value;
+      else if (name == "public_key_retrieval") ok = is_bool(value, s.public_key_retrieval);
+      else if (name == "statement_cache") ok = detail::Dsn::number(value, s.statement_cache) && s.statement_cache <= 16'382; // what a server allows
+      else if (name == "ssl") { // of versions before 3
+        bool on = false;
+        ok = is_bool(value, on);
+        s.tls = on ? Tls::Required : Tls::Disabled;
+      } else if (name == "tls") {
+        if (value == "disabled") s.tls = Tls::Disabled;
+        else if (value == "preferred") s.tls = Tls::Preferred;
+        else if (value == "required") s.tls = Tls::Required;
+        else if (value == "verify") s.tls = Tls::Verify;
+        else ok = false;
+      } else {
+        return fail("unknown parameter " + name);
+      }
+      if (!ok) return fail("wrong value of " + name);
+    }
+    if (config.tls && s.tls.value_or(Tls::Disabled) < Tls::Required) s.tls = Tls::Required;
+    if (!ca.empty() && s.tls != Tls::Verify) return fail("ca is for tls=verify");
+    s.connect_timeout = config.connect_timeout_ms;
+    s.query_timeout = config.query_timeout_ms;
+    if (!s.socket.empty() || s.tls == Tls::Disabled) return s;
+#ifdef QBUEM_DB_HAS_TLS
+    TlsContext::Options options;
+    options.verify = s.tls == Tls::Verify;
+    options.ca_file = ca;
+    auto context = TlsContext::client(options);
+    if (!context) return fail("TLS: " + context.error().message());
+    s.context = std::move(*context);
+#else
+    if (s.tls.value_or(Tls::Preferred) >= Tls::Required) return fail("built without TLS");
+#endif
+    return s;
+  }
+
+private:
+  static bool is_bool(std::string_view s, bool &to) noexcept {
+    to = s == "true" || s == "1";
+    return to || s == "false" || s == "0";
+  }
+};
+
+std::unexpected<std::error_code> refused(DbError e, std::string why) {
+  detail::connect_error() = std::move(why);
+  return std::unexpected(make_error_code(e));
+}
+std::unexpected<std::error_code> refused(std::string why) { return refused(DbError::ConnectionFailed, std::move(why)); }
+
+/// What the server says while there is no session yet. An error of its is one here, too.
+Task<Result<std::string_view>> hear(Session &s) {
+  std::string_view p;
+  while (true) {
+    switch (s.answer.in.next(p)) {
+    case mysql::Inbox::Got::Garbage: co_return refused("this is not a MySQL server");
+    case mysql::Inbox::Got::Packet: {
+      if (p.empty()) co_return refused("this is not a MySQL server");
+      if (p[0] != '\xFF') co_return p;
+      mysql::Reader r(p.substr(1));
+      const auto code = r.number<uint16_t>();
+      if (r.left() >= 6 && *r.at == '#') (void)r.take(6);
+      const bool is_auth = error_of(code, DbError::ConnectionFailed) == DbError::AuthenticationFailed;
+      co_return refused(is_auth ? DbError::AuthenticationFailed : DbError::ConnectionFailed, std::string(r.take(r.left())));
+    }
+    case mysql::Inbox::Got::Nothing: break;
+    }
+    if (s.broken) co_return refused("the server has closed the connection: " + s.broken.message());
+    if (const auto e = co_await Until(Exchange(s), detail::kNever)) co_return refused(e.message());
+  }
+}
+/// Say something in return.
+Task<std::error_code> tell(Session &s, std::string_view payload) {
+  s.out.clear();
+  const size_t at = mysql::begin_packet(s.out);
+  s.out += payload;
+  s.answer.in.set_sequence(mysql::end_packet(s.out, at, s.answer.in.sequence()));
+  s.sent = 0;
+  (void)s.flush();
+  if (must_send(s)) co_return co_await send_secure(s);
+  co_return std::error_code{};
+}
+
+std::string_view chars(std::span<const uint8_t> s) noexcept { return {reinterpret_cast<const char *>(s.data()), s.size()}; }
+
+constexpr std::string_view kNative = "mysql_native_password";
+constexpr std::string_view kSha2 = "caching_sha2_password";
+constexpr std::string_view kClear = "mysql_clear_password";
+
+/// A proof that we know the password, for this `nonce` only.
+std::string proof(std::string_view plugin, std::string_view password, std::string_view nonce) {
+  if (password.empty()) return {};
+  const auto with = [](auto a, const auto &b) {
+    for (size_t i = 0; i < a.size(); ++i) a[i] ^= b[i];
+    return std::string(chars(a));
+  };
+  if (plugin == kNative) {
+    const auto once = detail::sha1(password);
+    const auto twice = detail::sha1(once);
+    return with(once, detail::sha1(std::string(nonce).append(chars(twice))));
+  }
+  const auto once = crypto::sha256(password);
+  const auto twice = crypto::sha256(once);
+  return with(once, crypto::sha256(std::string(chars(twice)).append(nonce)));
+}
+
+/// For a server that does not remember us, over a connection that anybody may read.
+std::string encrypt_password(std::string_view password, std::string_view nonce, std::string_view key) {
+#ifdef QBUEM_DB_HAS_TLS
+  std::string text(password);
+  text += '\0';
+  for (size_t i = 0; i < text.size() && !nonce.empty(); ++i) text[i] = static_cast<char>(text[i] ^ nonce[i % nonce.size()]);
+  const std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(key.data(), static_cast<int>(key.size())), BIO_free);
+  const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+  const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(pkey ? EVP_PKEY_CTX_new(pkey.get(), nullptr) : nullptr, EVP_PKEY_CTX_free);
+  std::string result(1024, '\0');
+  size_t n = result.size();
+  const bool ok = ctx != nullptr && EVP_PKEY_encrypt_init(ctx.get()) == 1 && EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING) == 1 &&
+                  EVP_PKEY_encrypt(ctx.get(), reinterpret_cast<unsigned char *>(result.data()), &n,
+                                   reinterpret_cast<const unsigned char *>(text.data()), text.size()) == 1;
+  ERR_clear_error();
+  result.resize(ok ? n : 0);
+  return result;
+#else
+  (void)password, (void)nonce, (void)key;
+  return {};
+#endif
+}
+
+struct Greeting {
+  std::string version;
+  std::string plugin;
+  std::string nonce;
+  uint32_t capabilities = 0;
+
+  bool read(std::string_view p) {
+    mysql::Reader r(p);
+    if (r.number<uint8_t>() != 10) return false;
+    version = r.until_zero();
+    (void)r.number<uint32_t>(); // the number of the connection
+    nonce = r.take(8);
+    (void)r.number<uint8_t>();
+    capabilities = r.number<uint16_t>();
+    (void)r.number<uint8_t>(); // character set
+    (void)r.number<uint16_t>();
+    capabilities |= uint32_t{r.number<uint16_t>()} << 16U;
+    const size_t length = r.number<uint8_t>();
+    (void)r.take(10);
+    if (!r.ok) return false;
+    nonce += r.take(std::min(r.left(), std::max<size_t>(13, length > 8 ? length - 8 : 0)));
+    if (nonce.ends_with('\0')) nonce.pop_back();
+    plugin = r.until_zero();
+    return true;
+  }
+};
+
+/// Up to the OK of the server.
+Task<Result<void>> log_in(Session &s, const Settings &settings, std::string plugin, std::string nonce, bool is_private, bool is_local) {
+  while (true) {
+    const auto p = co_await hear(s);
+    if (!p) co_return std::unexpected(p.error());
+    mysql::Reader r(*p);
+    const auto kind = r.number<uint8_t>();
+    if (kind == 0) {
+      (void)r.length();
+      (void)r.length();
+      s.answer.status = r.number<uint16_t>();
+      co_return Result<void>{};
+    }
+    std::error_code e;
+    if (kind == 0xFE) {
+      plugin = r.until_zero();
+      nonce = r.take(r.left());
+      if (nonce.ends_with('\0')) nonce.pop_back();
+      if (plugin == kNative || plugin == kSha2) e = co_await tell(s, proof(plugin, settings.password, nonce));
+      else if (plugin == kClear && is_private) e = co_await tell(s, settings.password + '\0');
+      else co_return refused(DbError::AuthenticationFailed, "the server wants to authenticate with " + (plugin.empty() ? "an old password" : plugin) +
+                                                                (plugin == kClear ? ", for which TLS is required" : ", which is not supported"));
+    } else if (kind == 1 && plugin == kSha2) {
+      const std::string_view what = r.take(r.left());
+      if (what == "\x03") continue; // it remembers us
+      if (what == "\x04") {
+        if (is_private) {
+          e = co_await tell(s, settings.password + '\0');
+        } else if (is_local || settings.public_key_retrieval) {
+          e = co_await tell(s, "\x02");
         } else {
-            result.user = std::string(user_info);
+          co_return refused(DbError::AuthenticationFailed, "this server wants the password itself, which takes tls=required or public_key_retrieval=true");
         }
+      } else {
+        const std::string secret = encrypt_password(settings.password, nonce, what);
+        if (secret.empty()) co_return refused(DbError::AuthenticationFailed, "the password cannot be encrypted with the key of the server");
+        e = co_await tell(s, secret);
+      }
+    } else {
+      co_return refused("this is not a MySQL server");
     }
-
-    // host:port/dbname
-    if (auto slash = dsn.find('/'); slash != std::string_view::npos) {
-        auto host_port = dsn.substr(0, slash);
-        result.dbname  = std::string(dsn.substr(slash + 1));
-        if (auto colon = host_port.find(':'); colon != std::string_view::npos) {
-            result.host = std::string(host_port.substr(0, colon));
-            std::from_chars(host_port.data() + colon + 1,
-                            host_port.data() + host_port.size(),
-                            result.port);
-        } else {
-            result.host = std::string(host_port);
-        }
-    }
-
-    return result;
+    if (e) co_return refused(e.message());
+  }
 }
 
-// $N → ? placeholder conversion: shared, string-literal-aware implementation.
-using qbuem_routine::db_detail::convert_placeholders;
+Task<Result<SessionPtr>> open(const Settings &settings) {
+  TcpStream tcp;
+  if (!settings.socket.empty()) {
+    auto c = co_await UnixSocket::connect(settings.socket);
+    if (!c) co_return refused(settings.socket + ": " + c.error().message());
+    tcp = TcpStream(c->release());
+  } else {
+    auto c = co_await connect_tcp(settings.host, settings.port);
+    if (!c) co_return refused(settings.host + ": " + c.error().message());
+    tcp = std::move(*c);
+    tcp.set_nodelay(true);
+    tcp.set_keepalive(true);
+  }
+  sockaddr_storage peer{};
+  socklen_t size = sizeof(peer);
+  (void)::getpeername(tcp.fd(), reinterpret_cast<sockaddr *>(&peer), &size);
+  bool is_local = peer.ss_family == AF_UNIX;
+  if (peer.ss_family == AF_INET) is_local = (ntohl(reinterpret_cast<const sockaddr_in &>(peer).sin_addr.s_addr) >> 24U) == 127;
+  if (peer.ss_family == AF_INET6) is_local = IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6 &>(peer).sin6_addr);
+  bool is_private = !settings.socket.empty();
+  const Tls tls = is_private ? Tls::Disabled : settings.tls.value_or(is_local ? Tls::Disabled : Tls::Preferred);
 
-// Map MySQL's native error number to a transient (retryable) DbError where it
-// applies, else `fallback`. Lets with_transaction() retry real deadlocks /
-// lock-wait timeouts. 1213 = ER_LOCK_DEADLOCK, 1205 = ER_LOCK_WAIT_TIMEOUT.
-// 1213 = ER_LOCK_DEADLOCK, 1205 = ER_LOCK_WAIT_TIMEOUT, 3024 = ER_QUERY_TIMEOUT
-// (max_execution_time), 2013/2006 = CR_SERVER_LOST/GONE (a query that overran the
-// MYSQL_OPT_READ_TIMEOUT deadline aborts the connection with these).
-static DbError mysql_transient_or(MYSQL* db, DbError fallback) {
-    switch (mysql_errno(db)) {
-        case 1213: return DbError::Deadlock;
-        case 1205: return DbError::LockTimeout;
-        case 3024: return DbError::StatementTimeout;
-        case 2013: case 2006: return DbError::StatementTimeout;
-        default:   return fallback;
-    }
-}
-static DbError mysql_stmt_transient_or(MYSQL_STMT* stmt, DbError fallback) {
-    switch (mysql_stmt_errno(stmt)) {
-        case 1213: return DbError::Deadlock;
-        case 1205: return DbError::LockTimeout;
-        case 3024: return DbError::StatementTimeout;
-        case 2013: case 2006: return DbError::StatementTimeout;
-        default:   return fallback;
-    }
-}
-
-// ─── CellData ─────────────────────────────────────────────────────────────────
-
-struct CellData {
-    Value::Type type{Value::Type::Null};
-    int64_t     i64{0};
-    double      f64{0.0};
-    std::string text;
-};
-
-// ─── Column-value decode (from a text/string representation) ──────────────────
-
-static CellData cell_from_text(const char* val, unsigned long len,
-                                 MYSQL_FIELD* field) noexcept {
-    CellData c;
-    if (!val || !field) return c; // Null
-
-    switch (field->type) {
-        case MYSQL_TYPE_TINY:
-        case MYSQL_TYPE_SHORT:
-        case MYSQL_TYPE_INT24:
-        case MYSQL_TYPE_LONG:
-        case MYSQL_TYPE_LONGLONG:
-            c.type = Value::Type::Int64;
-            std::from_chars(val, val + len, c.i64);
-            break;
-        case MYSQL_TYPE_FLOAT:
-        case MYSQL_TYPE_DOUBLE:
-        case MYSQL_TYPE_DECIMAL:
-        case MYSQL_TYPE_NEWDECIMAL:
-            c.type = Value::Type::Float64;
-            std::from_chars(val, val + len, c.f64);
-            break;
-        case MYSQL_TYPE_BIT:
-            c.type = Value::Type::Int64;
-            c.i64  = 0;
-            for (unsigned long bi = 0; bi < len; ++bi)
-                c.i64 = (c.i64 << 8) | static_cast<uint8_t>(val[bi]);
-            break;
-        case MYSQL_TYPE_TINY_BLOB:
-        case MYSQL_TYPE_MEDIUM_BLOB:
-        case MYSQL_TYPE_LONG_BLOB:
-        case MYSQL_TYPE_BLOB:
-            if (field->flags & BINARY_FLAG) {
-                c.type = Value::Type::Blob;
-                c.text.assign(val, len);
-            } else {
-                c.type = Value::Type::Text;
-                c.text.assign(val, len);
-            }
-            break;
-        default:
-            c.type = Value::Type::Text;
-            c.text.assign(val, len);
-            break;
-    }
-    return c;
-}
-
-// ─── Row ─────────────────────────────────────────────────────────────────────
-
-class MysqlRow final : public IRow {
-public:
-    MysqlRow(std::shared_ptr<std::vector<std::string>> col_names,
-             std::vector<CellData> cells)
-        : col_names_(std::move(col_names)), cells_(std::move(cells)) {}
-
-    uint16_t column_count() const noexcept override {
-        return static_cast<uint16_t>(cells_.size());
-    }
-    std::string_view column_name(uint16_t idx) const noexcept override {
-        if (idx >= col_names_->size()) return {};
-        return (*col_names_)[idx];
-    }
-    Value get(uint16_t idx) const noexcept override {
-        if (idx >= cells_.size()) return null;
-        const auto& c = cells_[idx];
-        switch (c.type) {
-            case Value::Type::Null:    return null;
-            case Value::Type::Int64:   return c.i64;
-            case Value::Type::Float64: return c.f64;
-            case Value::Type::Bool:    return static_cast<bool>(c.i64);
-            case Value::Type::Text:    return std::string_view{c.text};
-            case Value::Type::Blob:
-                return BufferView{reinterpret_cast<const unsigned char*>(c.text.data()),
-                                  c.text.size()};
-        }
-        return null;
-    }
-    Value get(std::string_view name) const noexcept override {
-        for (uint16_t i = 0; i < col_names_->size(); ++i)
-            if ((*col_names_)[i] == name) return get(i);
-        return null;
-    }
-
-private:
-    std::shared_ptr<std::vector<std::string>> col_names_;
-    std::vector<CellData>                     cells_;
-};
-
-// ─── ResultSet ────────────────────────────────────────────────────────────────
-
-class MysqlResultSet final : public IResultSet {
-public:
-    MysqlResultSet(std::vector<std::vector<CellData>>       rows,
-                   std::shared_ptr<std::vector<std::string>> col_names,
-                   uint64_t affected,
-                   uint64_t last_id)
-        : rows_(std::move(rows))
-        , col_names_(std::move(col_names))
-        , affected_(affected)
-        , last_id_(last_id) {}
-
-    Task<const IRow*> next() override {
-        if (cursor_ >= rows_.size()) co_return nullptr;
-        current_ = std::make_unique<MysqlRow>(col_names_, std::move(rows_[cursor_++]));
-        co_return current_.get();
-    }
-
-    uint64_t affected_rows()  const noexcept override { return affected_; }
-    uint64_t last_insert_id() const noexcept override { return last_id_; }
-
-private:
-    std::vector<std::vector<CellData>>        rows_;
-    std::shared_ptr<std::vector<std::string>> col_names_;
-    std::size_t                               cursor_{0};
-    std::unique_ptr<MysqlRow>                 current_;
-    uint64_t                                  affected_;
-    uint64_t                                  last_id_;
-};
-
-// ─── Forward declaration ──────────────────────────────────────────────────────
-
-class MysqlConnectionPool;
-
-// ─── Slot ─────────────────────────────────────────────────────────────────────
-// Owns one MYSQL* + its serializing mutex.  Held via shared_ptr so a connection
-// (and its statements/transactions/result sets) checked out of the pool keeps the
-// slot alive even if drain() clears the pool concurrently — otherwise a live
-// handle would touch a freed MYSQL/mutex (use-after-free).
-
-struct MysqlSlot {
-    using Clock = std::chrono::steady_clock;
-
-    MYSQL*             conn{nullptr};
-    std::mutex         mutex;
-    Clock::time_point  idle_since{Clock::now()};
-    // Set when begin() opens a transaction, cleared on commit()/rollback().  Lets
-    // the connection destructor roll back a transaction the holder left open so it
-    // never bleeds into the next user of this pooled connection.  (libmysqlclient
-    // exposes no public "in transaction?" query, hence this explicit flag.)
-    bool               in_txn{false};
-
-    explicit MysqlSlot(MYSQL* c) noexcept : conn(c) {}
-    ~MysqlSlot() { if (conn) { mysql_close(conn); conn = nullptr; } }
-
-    MysqlSlot(const MysqlSlot&)            = delete;
-    MysqlSlot& operator=(const MysqlSlot&) = delete;
-
-    void mark_idle() noexcept { idle_since = Clock::now(); }
-
-    bool needs_liveness_check() const noexcept {
-        // Only ping connections that have been idle for more than 30s
-        return (Clock::now() - idle_since) > std::chrono::seconds{30};
-    }
-};
-
-// ─── Streaming ResultSet ──────────────────────────────────────────────────────
-// Lazy, bounded-memory result for SELECTs from conn->query(): the statement uses
-// a read-only server-side cursor (no client-side store_result), and next() pulls
-// one row at a time via mysql_stmt_fetch. Owns its MYSQL_STMT + MYSQL_RES (closed
-// on exhaustion or destruction, so abandoning a partial scan is safe) and holds a
-// shared_ptr<MysqlSlot> keepalive. Bound result buffers are members (never
-// reallocated after bind), with oversized columns re-fetched into a scratch
-// buffer — same invariant as the buffered path.
-
-class MysqlStreamResultSet final : public IResultSet {
-public:
-    MysqlStreamResultSet(std::shared_ptr<MysqlSlot> slot, MYSQL_STMT* stmt,
-                         MYSQL_RES* meta,
-                         std::shared_ptr<std::vector<std::string>> col_names,
-                         uint64_t affected, uint64_t last_id)
-        : slot_(std::move(slot)), stmt_(stmt), meta_(meta),
-          fields_(mysql_fetch_fields(meta)), col_names_(std::move(col_names)),
-          ncols_(mysql_num_fields(meta)), affected_(affected), last_id_(last_id),
-          res_binds_(ncols_), col_bufs_(ncols_), col_lens_(ncols_, 0),
-          col_nulls_(std::make_unique<MyBool[]>(ncols_)) {}
-
-    ~MysqlStreamResultSet() override { cleanup(); }
-
-    MysqlStreamResultSet(const MysqlStreamResultSet&)            = delete;
-    MysqlStreamResultSet& operator=(const MysqlStreamResultSet&) = delete;
-
-    // Bind the member result buffers to the statement (once, before fetching).
-    // Members are stable for our lifetime, so the captured pointers stay valid.
-    [[nodiscard]] bool bind() {
-        for (unsigned int i = 0; i < ncols_; ++i) {
-            auto& b = res_binds_[i];
-            std::memset(&b, 0, sizeof(b));
-            const unsigned long init_sz =
-                fields_[i].max_length > 0 ? fields_[i].max_length + 1 : 256;
-            col_bufs_[i].resize(init_sz);
-            b.buffer_type   = MYSQL_TYPE_STRING;
-            b.buffer        = col_bufs_[i].data();
-            b.buffer_length = static_cast<unsigned long>(col_bufs_[i].size());
-            b.length        = &col_lens_[i];
-            b.is_null       = &col_nulls_[i];
-        }
-        return ncols_ == 0 || mysql_stmt_bind_result(stmt_, res_binds_.data()) == 0;
-    }
-
-    Task<const IRow*> next() override {
-        std::lock_guard lock{slot_->mutex};
-        if (!stmt_) co_return nullptr;
-        const int fetch_rc = mysql_stmt_fetch(stmt_);
-        if (fetch_rc != 0 && fetch_rc != MYSQL_DATA_TRUNCATED) {
-            cleanup(); // MYSQL_NO_DATA (100) or error → end of stream
-            co_return nullptr;
-        }
-        std::vector<CellData> row;
-        row.reserve(ncols_);
-        for (unsigned int i = 0; i < ncols_; ++i) {
-            if (col_nulls_[i]) { row.push_back(CellData{}); continue; }
-            if (col_lens_[i] > col_bufs_[i].size()) {
-                if (scratch_.size() < col_lens_[i]) scratch_.resize(col_lens_[i]);
-                MYSQL_BIND    rb{};
-                unsigned long rlen   = 0;
-                MyBool        rnull  = 0;
-                MyBool        rerror = 0;
-                std::memset(&rb, 0, sizeof(rb));
-                rb.buffer_type   = MYSQL_TYPE_STRING;
-                rb.buffer        = scratch_.data();
-                rb.buffer_length = col_lens_[i];
-                rb.length        = &rlen;
-                rb.is_null       = &rnull;
-                rb.error         = &rerror;
-                if (mysql_stmt_fetch_column(stmt_, &rb, i, 0) == 0)
-                    row.push_back(cell_from_text(scratch_.data(), col_lens_[i], &fields_[i]));
-                else
-                    row.push_back(CellData{});
-            } else {
-                row.push_back(cell_from_text(col_bufs_[i].data(), col_lens_[i], &fields_[i]));
-            }
-        }
-        current_ = std::make_unique<MysqlRow>(col_names_, std::move(row));
-        co_return current_.get();
-    }
-
-    uint64_t affected_rows()  const noexcept override { return affected_; }
-    uint64_t last_insert_id() const noexcept override { return last_id_; }
-
-private:
-    void cleanup() noexcept {
-        if (meta_) { mysql_free_result(meta_); meta_ = nullptr; }
-        if (stmt_) { mysql_stmt_close(stmt_); stmt_ = nullptr; }
-    }
-
-    std::shared_ptr<MysqlSlot>                slot_; // keepalive
-    MYSQL_STMT*                               stmt_;
-    MYSQL_RES*                                meta_;
-    MYSQL_FIELD*                              fields_;
-    std::shared_ptr<std::vector<std::string>> col_names_;
-    unsigned int                              ncols_;
-    uint64_t                                  affected_, last_id_;
-    std::vector<MYSQL_BIND>                   res_binds_;
-    std::vector<std::vector<char>>            col_bufs_;
-    std::vector<unsigned long>                col_lens_;
-    std::unique_ptr<MyBool[]>                 col_nulls_;
-    std::vector<char>                         scratch_;
-    std::unique_ptr<MysqlRow>                 current_;
-};
-
-// ─── Connection-creation helper ───────────────────────────────────────────────
-
-static MYSQL* create_connection(const MysqlDsn& dsn, unsigned query_timeout_ms = 0) {
-    MYSQL* conn = mysql_init(nullptr);
-    if (!conn) return nullptr;
-
-    mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4");
-    // Hard query-timeout backstop. max_execution_time (set after connect) does NOT
-    // apply to the prepared-statement (binary) protocol this driver uses, so rely
-    // on a network read timeout: if the server hasn't produced the result within
-    // the deadline the client aborts (errno CR_SERVER_LOST 2013 → StatementTimeout).
-    // Granularity is whole seconds, so sub-second timeouts round up to 1s.
-    if (query_timeout_ms > 0) {
-        unsigned read_timeout_sec = (query_timeout_ms + 999) / 1000;
-        if (read_timeout_sec < 1) read_timeout_sec = 1;
-        mysql_options(conn, MYSQL_OPT_READ_TIMEOUT, &read_timeout_sec);
-    }
-    // NOTE: MYSQL_OPT_RECONNECT is intentionally NOT enabled.  libmysqlclient's
-    // auto-reconnect silently drops session state (open transaction, temp tables,
-    // prepared statements, SET vars) mid-flight, which can corrupt transactional
-    // guarantees; the pool reconnects explicitly via ping().  It is also removed
-    // in MySQL 8.3+.
-    if (dsn.use_ssl) {
-        // MYSQL_OPT_SSL_MODE (a mysql_option ENUMERATOR, not a macro — guard on
-        // the library version, not #ifdef) replaced the removed
-        // MYSQL_OPT_SSL_ENFORCE.  Takes an unsigned-int enum value.
-#if MYSQL_VERSION_ID >= 50711
-        unsigned int ssl_mode = SSL_MODE_REQUIRED;
-        mysql_options(conn, MYSQL_OPT_SSL_MODE, &ssl_mode);
+  const auto s = std::make_shared<Session>(std::move(tcp), settings.query_timeout, settings.statement_cache);
+  Greeting hello;
+  {
+    const auto p = co_await hear(*s);
+    if (!p) co_return std::unexpected(p.error());
+    if (!hello.read(*p)) co_return refused("this is not a MySQL server");
+  }
+  constexpr uint32_t kNeeded = mysql::kProtocol41 | mysql::kSecureConnection | mysql::kPluginAuth;
+  if ((hello.capabilities & kNeeded) != kNeeded) co_return refused("the server is too old: " + hello.version);
+  uint32_t capabilities = kNeeded | mysql::kLongPassword | mysql::kLongFlag | mysql::kFoundRows | mysql::kTransactions |
+                          mysql::kMultiResults | mysql::kPsMultiResults | mysql::kDeprecateEof;
+  capabilities &= hello.capabilities | mysql::kLongPassword; // MariaDB uses that bit for something else
+  if (!settings.database.empty()) capabilities |= mysql::kConnectWithDb;
+  s->answer.has_eof = (capabilities & mysql::kDeprecateEof) == 0;
+  std::string first;
+  const auto begin = [&] {
+    first.clear();
+    mysql::store(first, capabilities);
+    mysql::store(first, uint32_t{1} << 30U); // the largest packet
+    first += '\x2D';                         // utf8mb4
+    first.append(23, '\0');
+  };
+  if (tls != Tls::Disabled) {
+#ifdef QBUEM_DB_HAS_TLS
+    if ((hello.capabilities & mysql::kSsl) != 0) {
+      capabilities |= mysql::kSsl;
+      begin();
+      if (const auto e = co_await tell(*s, first)) co_return refused(e.message());
+      while (!s->flush()) co_return refused("the server does not read");
+      s->leave_thread(); // TLS waits in its own way
+      auto t = TlsTransport::over(*settings.context, std::move(s->tcp), settings.host);
+      if (!t) co_return refused("TLS: " + t.error().message());
+      if (const auto r = co_await (*t)->handshake(); !r) co_return refused("TLS: " + r.error().message());
+      s->secure = std::move(*t);
+      is_private = true;
+    } else
 #endif
-    }
+      if (tls >= Tls::Required) co_return refused("the server has no TLS");
+  }
+  const std::string plugin = hello.plugin == kNative ? std::string(kNative) : std::string(kSha2);
+  const std::string answer = proof(plugin, settings.password, hello.nonce);
+  begin();
+  first.append(settings.user.c_str(), settings.user.size() + 1);
+  first += static_cast<char>(answer.size());
+  first += answer;
+  if (!settings.database.empty()) first.append(settings.database.c_str(), settings.database.size() + 1);
+  first.append(plugin.c_str(), plugin.size() + 1);
+  if (const auto e = co_await tell(*s, first)) co_return refused(e.message());
+  if (auto r = co_await log_in(*s, settings, plugin, hello.nonce, is_private, is_local); !r) co_return std::unexpected(r.error());
 
-    // Allow caching_sha2_password (the MySQL 8+/9 DEFAULT auth plugin) to
-    // complete over a non-TLS connection by fetching the server's RSA public
-    // key.  Without this, the very first connection to a stock MySQL 8/9 server
-    // fails unless SSL is configured — a common production foot-gun.  The
-    // option is a MySQL-8.0.4+ enumerator (absent on MariaDB).
-#if MYSQL_VERSION_ID >= 80004 && !defined(MARIADB_VERSION_ID) && !defined(MARIADB_BASE_VERSION)
-    bool get_server_public_key = true;
-    mysql_options(conn, MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &get_server_public_key);
+  s->is_maria = hello.version.contains("MariaDB");
+  std::string setup = "SET NAMES utf8mb4";
+  std::string limit;
+  if (settings.query_timeout != 0)
+    limit = s->is_maria ? ", SESSION max_statement_time = " + std::to_string(settings.query_timeout / 1000) + '.' +
+                                                    std::to_string(1000 + settings.query_timeout % 1000).substr(1)
+                                              : ", SESSION max_execution_time = " + std::to_string(settings.query_timeout);
+  s->command('\x03', setup + limit);
+  auto e = co_await finish(*s, DbError::ConnectionFailed);
+  if (e && !s->is_lost && s->answer.code == 1193) { // a server that does not know the variable
+    s->command('\x03', setup);
+    e = co_await finish(*s, DbError::ConnectionFailed);
+  }
+  if (e) co_return refused(s->error);
+  co_return s;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized" // of the variant inside of a Step, which knows better
+#endif
+Task<Result<std::unique_ptr<IConnection>>> connect(std::shared_ptr<const Settings> settings) {
+  Result<SessionPtr> s;
+  if (settings->connect_timeout == 0) {
+    s = co_await open(*settings);
+  } else {
+    auto opening = with_timeout(open(*settings), std::chrono::milliseconds(settings->connect_timeout));
+    s = co_await opening;
+    if (!s && s.error() == std::errc::timed_out) s = refused("no connection in time");
+  }
+  if (!s) co_return std::unexpected(s.error());
+  co_return std::make_unique<MyConnection>(std::move(*s));
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
 #endif
 
-    // TCP keepalive — counters cloud-firewall dropping of idle connections
-#ifdef MYSQL_OPT_TCP_KEEPIDLE
-    const unsigned int keepidle     = 60;  // start probing after 60s idle
-    const unsigned int keepinterval = 10;  // 10s between probes
-    const unsigned int keepcount    = 3;   // close the connection after 3 failed probes
-    mysql_options(conn, MYSQL_OPT_TCP_KEEPIDLE,     &keepidle);
-    mysql_options(conn, MYSQL_OPT_TCP_KEEPINTERVAL, &keepinterval);
-    mysql_options(conn, MYSQL_OPT_TCP_KEEPCOUNT,    &keepcount);
-#endif
-
-    const char* pass_ptr = dsn.password.empty() ? nullptr : dsn.password.c_str();
-    if (!mysql_real_connect(conn,
-                            dsn.host.c_str(),
-                            dsn.user.c_str(),
-                            pass_ptr,
-                            dsn.dbname.c_str(),
-                            dsn.port,
-                            nullptr, 0)) {
-        mysql_close(conn);
-        return nullptr;
-    }
-    // Enforce the query timeout server-side: max_execution_time cancels a runaway
-    // SELECT (→ errno 3024, mapped to StatementTimeout). It applies to read-only
-    // SELECTs only — MySQL has no per-statement timeout for writes — but covers the
-    // common runaway-query case. MySQL 5.7.8+; ignored (harmless) on MariaDB.
-    if (query_timeout_ms > 0) {
-        const std::string sql =
-            "SET SESSION max_execution_time=" + std::to_string(query_timeout_ms);
-        mysql_query(conn, sql.c_str());
-    }
-    return conn;
-}
-
-// ─── Parameter-binding buffers (one independent numeric buffer per parameter) ──
-
-struct ParamBuf {
-    int64_t i64{};
-    double  f64{};
-};
-
-// ─── Prepared-statement execution helper ──────────────────────────────────────
-// The caller MUST hold the owning slot's mutex when calling this.
-// stmt must already be prepared; resetting it is the caller's responsibility.
-
-static Result<std::unique_ptr<IResultSet>>
-exec_stmt(MYSQL_STMT* stmt, std::span<const Value> params) {
-    // Parameter binding — zero-copy: Text/Blob reference the Value data directly
-    std::vector<ParamBuf>   num_bufs(params.size());
-    std::vector<MYSQL_BIND> binds(params.size());
-
-    for (std::size_t i = 0; i < params.size(); ++i) {
-        auto& b   = binds[i];
-        auto& buf = num_bufs[i];
-        const auto& v = params[i];
-        std::memset(&b, 0, sizeof(b));
-        switch (v.type()) {
-            case Value::Type::Null:
-                b.buffer_type = MYSQL_TYPE_NULL;
-                break;
-            case Value::Type::Bool:
-            case Value::Type::Int64:
-                buf.i64         = v.get<int64_t>();
-                b.buffer_type   = MYSQL_TYPE_LONGLONG;
-                b.buffer        = &buf.i64;
-                b.buffer_length = sizeof(int64_t);
-                break;
-            case Value::Type::Float64:
-                buf.f64         = v.get<double>();
-                b.buffer_type   = MYSQL_TYPE_DOUBLE;
-                b.buffer        = &buf.f64;
-                b.buffer_length = sizeof(double);
-                break;
-            case Value::Type::Text: {
-                auto sv = v.get<std::string_view>();
-                b.buffer_type   = MYSQL_TYPE_STRING;
-                // zero-copy: the params span stays valid until exec completes
-                b.buffer        = const_cast<void*>(static_cast<const void*>(sv.data()));
-                b.buffer_length = static_cast<unsigned long>(sv.size());
-                break;
-            }
-            case Value::Type::Blob: {
-                auto bv = v.get<BufferView>();
-                b.buffer_type   = MYSQL_TYPE_BLOB;
-                b.buffer        = const_cast<void*>(static_cast<const void*>(bv.data()));
-                b.buffer_length = static_cast<unsigned long>(bv.size());
-                break;
-            }
-        }
-    }
-
-    if (!params.empty() && mysql_stmt_bind_param(stmt, binds.data()))
-        return unexpected(db_error(DbError::QueryFailed));
-
-    if (mysql_stmt_execute(stmt))
-        return unexpected(db_error(mysql_stmt_transient_or(stmt, DbError::QueryFailed)));
-
-    const uint64_t affected = static_cast<uint64_t>(mysql_stmt_affected_rows(stmt));
-    const uint64_t last_id  = static_cast<uint64_t>(mysql_stmt_insert_id(stmt));
-
-    MYSQL_RES* meta = mysql_stmt_result_metadata(stmt);
-    if (!meta) {
-        return std::make_unique<MysqlResultSet>(
-            std::vector<std::vector<CellData>>{},
-            std::make_shared<std::vector<std::string>>(),
-            affected, last_id);
-    }
-
-    const unsigned int ncols  = mysql_num_fields(meta);
-    MYSQL_FIELD*       fields = mysql_fetch_fields(meta);
-
-    auto col_names = std::make_shared<std::vector<std::string>>();
-    col_names->reserve(ncols);
-    for (unsigned int i = 0; i < ncols; ++i)
-        col_names->emplace_back(fields[i].name ? fields[i].name : "");
-
-    // Result binding (received in TEXT form)
-    std::vector<MYSQL_BIND>        res_binds(ncols);
-    std::vector<std::vector<char>> col_bufs(ncols);
-    std::vector<unsigned long>     col_lens(ncols, 0);
-    auto col_nulls = std::make_unique<MyBool[]>(ncols); // bool[]/my_bool[], all false
-
-    for (unsigned int i = 0; i < ncols; ++i) {
-        auto& b = res_binds[i];
-        std::memset(&b, 0, sizeof(b));
-        const unsigned long init_sz =
-            fields[i].max_length > 0 ? fields[i].max_length + 1 : 256;
-        col_bufs[i].resize(init_sz);
-        b.buffer_type   = MYSQL_TYPE_STRING;
-        b.buffer        = col_bufs[i].data();
-        b.buffer_length = static_cast<unsigned long>(col_bufs[i].size());
-        b.length        = &col_lens[i];
-        b.is_null       = &col_nulls[i];
-    }
-
-    if (mysql_stmt_bind_result(stmt, res_binds.data())) {
-        mysql_free_result(meta);
-        return unexpected(db_error(DbError::QueryFailed));
-    }
-
-    if (mysql_stmt_store_result(stmt)) {
-        mysql_free_result(meta);
-        return unexpected(db_error(DbError::QueryFailed));
-    }
-
-    // Scratch buffer for columns whose value exceeds the bound buffer (see below).
-    // It grows monotonically and is reused across cells; it is deliberately NOT one
-    // of the bound col_bufs.
-    std::vector<char> scratch;
-
-    std::vector<std::vector<CellData>> rows;
-    int fetch_rc;
-    while ((fetch_rc = mysql_stmt_fetch(stmt)) == 0 || fetch_rc == MYSQL_DATA_TRUNCATED) {
-        std::vector<CellData> row;
-        row.reserve(ncols);
-        for (unsigned int i = 0; i < ncols; ++i) {
-            if (col_nulls[i]) {
-                row.push_back(CellData{});
-                continue;
-            }
-            // The library captured the bound buffer pointers in mysql_stmt_bind_result;
-            // it writes into THOSE on every mysql_stmt_fetch.  We therefore must never
-            // reallocate a bound col_bufs[i] inside this loop — doing so frees a buffer
-            // the library still holds, so the next fetch is a use-after-free.  When a
-            // value was truncated (its true length, reported via col_lens[i], exceeds
-            // the bound buffer), re-fetch the full value into a separate scratch buffer
-            // through a local MYSQL_BIND; the bound buffers stay untouched and valid.
-            if (col_lens[i] > col_bufs[i].size()) {
-                if (scratch.size() < col_lens[i]) scratch.resize(col_lens[i]);
-                MYSQL_BIND    rb{};
-                unsigned long rlen   = 0;
-                MyBool        rnull  = 0;
-                MyBool        rerror = 0;
-                std::memset(&rb, 0, sizeof(rb));
-                rb.buffer_type   = MYSQL_TYPE_STRING;
-                rb.buffer        = scratch.data();
-                rb.buffer_length = col_lens[i];
-                rb.length        = &rlen;
-                rb.is_null       = &rnull;
-                rb.error         = &rerror;
-                if (mysql_stmt_fetch_column(stmt, &rb, i, 0) == 0)
-                    row.push_back(cell_from_text(scratch.data(), col_lens[i], &fields[i]));
-                else
-                    row.push_back(CellData{}); // re-fetch failed → treat as NULL
-            } else {
-                row.push_back(cell_from_text(col_bufs[i].data(), col_lens[i], &fields[i]));
-            }
-        }
-        rows.push_back(std::move(row));
-    }
-
-    mysql_free_result(meta);
-    return std::make_unique<MysqlResultSet>(
-        std::move(rows), std::move(col_names), affected, last_id);
-}
-
-// ─── Query execution helper (prepare → exec_stmt → close) ─────────────────────
-
-static Result<std::unique_ptr<IResultSet>>
-exec_query(MYSQL* conn, std::string_view sql, std::span<const Value> params) {
-    const auto converted = convert_placeholders(sql);
-
-    MYSQL_STMT* stmt = mysql_stmt_init(conn);
-    if (!stmt)
-        return unexpected(db_error(DbError::QueryFailed));
-
-    if (mysql_stmt_prepare(stmt, converted.c_str(),
-                           static_cast<unsigned long>(converted.size()))) {
-        mysql_stmt_close(stmt);
-        return unexpected(db_error(DbError::QueryFailed));
-    }
-
-    auto result = exec_stmt(stmt, params);
-    mysql_stmt_close(stmt);
-    return result;
-}
-
-// ─── Streaming query helper (prepare → execute → stream rows) ─────────────────
-// One-shot statement owned by the returned MysqlStreamResultSet. DML (no result
-// set) is executed eagerly and returned as a buffered empty result; SELECTs use a
-// read-only server-side cursor and stream rows lazily.
-static Result<std::unique_ptr<IResultSet>>
-exec_query_streaming(std::shared_ptr<MysqlSlot> slot, std::string_view sql,
-                     std::span<const Value> params) {
-    const auto converted = convert_placeholders(sql);
-
-    MYSQL_STMT* stmt = mysql_stmt_init(slot->conn);
-    if (!stmt) return unexpected(db_error(DbError::QueryFailed));
-
-    if (mysql_stmt_prepare(stmt, converted.c_str(),
-                           static_cast<unsigned long>(converted.size()))) {
-        const DbError e = mysql_stmt_transient_or(stmt, DbError::QueryFailed);
-        mysql_stmt_close(stmt);
-        return unexpected(db_error(e));
-    }
-
-    // Read-only server-side cursor for result-producing statements so rows are
-    // streamed rather than buffered client-side. (field_count==0 → DML, no cursor.)
-    if (mysql_stmt_field_count(stmt) > 0) {
-        unsigned long cursor_type = CURSOR_TYPE_READ_ONLY;
-        mysql_stmt_attr_set(stmt, STMT_ATTR_CURSOR_TYPE, &cursor_type);
-    }
-
-    // Bind parameters (zero-copy; num_bufs/binds outlive execute()).
-    std::vector<ParamBuf>   num_bufs(params.size());
-    std::vector<MYSQL_BIND> binds(params.size());
-    for (std::size_t i = 0; i < params.size(); ++i) {
-        auto& b = binds[i]; auto& buf = num_bufs[i]; const auto& v = params[i];
-        std::memset(&b, 0, sizeof(b));
-        switch (v.type()) {
-            case Value::Type::Null: b.buffer_type = MYSQL_TYPE_NULL; break;
-            case Value::Type::Bool:
-            case Value::Type::Int64:
-                buf.i64 = v.get<int64_t>(); b.buffer_type = MYSQL_TYPE_LONGLONG;
-                b.buffer = &buf.i64; b.buffer_length = sizeof(int64_t); break;
-            case Value::Type::Float64:
-                buf.f64 = v.get<double>(); b.buffer_type = MYSQL_TYPE_DOUBLE;
-                b.buffer = &buf.f64; b.buffer_length = sizeof(double); break;
-            case Value::Type::Text: {
-                auto sv = v.get<std::string_view>();
-                b.buffer_type = MYSQL_TYPE_STRING;
-                b.buffer = const_cast<void*>(static_cast<const void*>(sv.data()));
-                b.buffer_length = static_cast<unsigned long>(sv.size()); break;
-            }
-            case Value::Type::Blob: {
-                auto bv = v.get<BufferView>();
-                b.buffer_type = MYSQL_TYPE_BLOB;
-                b.buffer = const_cast<void*>(static_cast<const void*>(bv.data()));
-                b.buffer_length = static_cast<unsigned long>(bv.size()); break;
-            }
-        }
-    }
-    if (!params.empty() && mysql_stmt_bind_param(stmt, binds.data())) {
-        mysql_stmt_close(stmt);
-        return unexpected(db_error(DbError::QueryFailed));
-    }
-
-    if (mysql_stmt_execute(stmt)) { // eager — DML side effects happen here
-        const DbError e = mysql_stmt_transient_or(stmt, DbError::QueryFailed);
-        mysql_stmt_close(stmt);
-        return unexpected(db_error(e));
-    }
-
-    const uint64_t affected = static_cast<uint64_t>(mysql_stmt_affected_rows(stmt));
-    const uint64_t last_id  = static_cast<uint64_t>(mysql_stmt_insert_id(stmt));
-
-    MYSQL_RES* meta = mysql_stmt_result_metadata(stmt);
-    if (!meta) { // no result set (DML) — buffered empty result
-        mysql_stmt_close(stmt);
-        return std::make_unique<MysqlResultSet>(
-            std::vector<std::vector<CellData>>{},
-            std::make_shared<std::vector<std::string>>(), affected, last_id);
-    }
-
-    const unsigned int ncols  = mysql_num_fields(meta);
-    MYSQL_FIELD*       fields = mysql_fetch_fields(meta);
-    auto col_names = std::make_shared<std::vector<std::string>>();
-    col_names->reserve(ncols);
-    for (unsigned int i = 0; i < ncols; ++i)
-        col_names->emplace_back(fields[i].name ? fields[i].name : "");
-
-    auto rs = std::make_unique<MysqlStreamResultSet>(
-        std::move(slot), stmt, meta, std::move(col_names), affected, last_id);
-    if (!rs->bind()) // rs destructor frees meta + closes stmt
-        return unexpected(db_error(DbError::QueryFailed));
-    return rs;
-}
-
-// ─── Statement ────────────────────────────────────────────────────────────────
-// Holds a shared_ptr<MysqlSlot> keepalive (so the MYSQL*/mutex outlive it); db_
-// and mx_ are cached from the slot for unchanged method bodies.
-
-class MysqlStatement final : public IStatement {
+class MyDriver final : public IDBDriver {
 public:
-    MysqlStatement(std::shared_ptr<MysqlSlot> slot, std::string sql)
-        : slot_(std::move(slot)), db_(slot_->conn), sql_(std::move(sql)),
-          mx_(slot_->mutex) {}
-
-    ~MysqlStatement() override {
-        if (stmt_) mysql_stmt_close(stmt_);
-    }
-
-    Task<Result<std::unique_ptr<IResultSet>>>
-    execute(std::span<const Value> params) override {
-        std::lock_guard lock{mx_};
-        if (!ensure_prepared())
-            co_return unexpected(db_error(DbError::PrepareStatementFailed));
-        mysql_stmt_reset(stmt_);
-        co_return exec_stmt(stmt_, params);
-    }
-
-    Task<Result<uint64_t>>
-    execute_dml(std::span<const Value> params) override {
-        auto rs = co_await execute(params);
-        if (!rs) co_return unexpected(rs.error());
-        co_return (*rs)->affected_rows();
-    }
-
-private:
-    bool ensure_prepared() {
-        if (stmt_) return true;
-        const auto converted = convert_placeholders(sql_);
-        stmt_ = mysql_stmt_init(db_);
-        if (!stmt_) return false;
-        if (mysql_stmt_prepare(stmt_, converted.c_str(),
-                               static_cast<unsigned long>(converted.size()))) {
-            mysql_stmt_close(stmt_); stmt_ = nullptr;
-            return false;
-        }
-        return true;
-    }
-
-    std::shared_ptr<MysqlSlot> slot_; // keepalive — declared first (init order)
-    MYSQL_STMT* stmt_{nullptr};
-    MYSQL*      db_;
-    std::string sql_;
-    std::mutex& mx_;
+  [[nodiscard]] std::string_view driver_name() const noexcept override { return "mysql"; }
+  [[nodiscard]] bool accepts(std::string_view dsn) const noexcept override {
+    return dsn.starts_with("mysql://") || dsn.starts_with("mariadb://");
+  }
+  Step<Result<std::unique_ptr<IConnectionPool>>> pool(std::string_view dsn, PoolConfig config) override {
+    using R = Result<std::unique_ptr<IConnectionPool>>;
+    if (!accepts(dsn) || dsn.contains('\0')) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
+    auto settings = Settings::parse(dsn, config);
+    if (!settings) return R(std::unexpected(settings.error()));
+    auto pool = std::make_unique<ConnectionPool>(
+        [s = std::make_shared<const Settings>(std::move(*settings))] { return connect(s); }, config);
+    return [](std::unique_ptr<ConnectionPool> p) -> Task<R> {
+      if (auto r = co_await p->warmup(); !r) co_return std::unexpected(r.error());
+      co_return std::move(p);
+    }(std::move(pool));
+  }
 };
 
-// ─── Transaction ──────────────────────────────────────────────────────────────
+} // namespace
 
-class MysqlTransaction final : public ITransaction {
-public:
-    explicit MysqlTransaction(std::shared_ptr<MysqlSlot> slot)
-        : slot_(std::move(slot)), db_(slot_->conn), mx_(slot_->mutex) {}
+std::unique_ptr<IDBDriver> make_mysql_driver() { return std::make_unique<MyDriver>(); }
 
-    Task<Result<void>> commit() override {
-        std::lock_guard lock{mx_};
-        auto r = exec_sql("COMMIT");
-        slot_->in_txn = false; // transaction finalized (even on error: it is over)
-        co_return r;
-    }
-    Task<Result<void>> rollback() override {
-        std::lock_guard lock{mx_};
-        auto r = exec_sql("ROLLBACK");
-        slot_->in_txn = false;
-        co_return r;
-    }
-    Task<Result<void>> savepoint(std::string_view name) override {
-        if (!db_detail::is_safe_ident(name))
-            co_return unexpected(db_error(DbError::QueryFailed));
-        std::lock_guard lock{mx_};
-        co_return exec_sql("SAVEPOINT " + std::string(name));
-    }
-    Task<Result<void>> rollback_to(std::string_view name) override {
-        if (!db_detail::is_safe_ident(name))
-            co_return unexpected(db_error(DbError::QueryFailed));
-        std::lock_guard lock{mx_};
-        co_return exec_sql("ROLLBACK TO SAVEPOINT " + std::string(name));
-    }
-    Task<Result<uint64_t>>
-    execute(std::string_view sql, std::span<const Value> params) override {
-        std::lock_guard lock{mx_};
-        auto rs = exec_query(db_, sql, params);
-        if (!rs) co_return unexpected(rs.error());
-        co_return (*rs)->affected_rows();
-    }
-
-private:
-    Result<void> exec_sql(const std::string& sql) {
-        if (mysql_query(db_, sql.c_str()))
-            return unexpected(db_error(mysql_transient_or(db_, DbError::TransactionFailed)));
-        return {};
-    }
-
-    std::shared_ptr<MysqlSlot> slot_; // keepalive — declared first (init order)
-    MYSQL*      db_;
-    std::mutex& mx_;
-};
-
-// ─── Connection ───────────────────────────────────────────────────────────────
-
-class MysqlConnection final : public IConnection {
-public:
-    MysqlConnection(std::shared_ptr<MysqlSlot> slot, size_t slot_idx,
-                    MysqlConnectionPool* pool)
-        : slot_(std::move(slot)), db_(slot_->conn), mx_(slot_->mutex),
-          slot_idx_(slot_idx), pool_(pool) {}
-
-    ~MysqlConnection() override;  // defined below (after MysqlConnectionPool is complete)
-
-    ConnectionState state() const noexcept override { return state_; }
-
-    Task<Result<std::unique_ptr<IStatement>>>
-    prepare(std::string_view sql) override {
-        co_return std::make_unique<MysqlStatement>(slot_, std::string(sql));
-    }
-
-    Task<Result<std::unique_ptr<IResultSet>>>
-    query(std::string_view sql, std::span<const Value> params) override {
-        std::lock_guard lock{mx_};
-        co_return exec_query_streaming(slot_, sql, params);
-    }
-
-    Task<Result<std::unique_ptr<ITransaction>>>
-    begin(IsolationLevel level) override {
-        static constexpr std::string_view kLevel[] = {
-            "READ UNCOMMITTED", "READ COMMITTED",
-            "REPEATABLE READ",  "SERIALIZABLE",
-        };
-        const auto li = static_cast<uint8_t>(level);
-        {
-            std::lock_guard lock{mx_};
-            const std::string set_sql =
-                std::string("SET TRANSACTION ISOLATION LEVEL ")
-                + std::string(kLevel[li < 4 ? li : 1]);
-            // Surface a failed isolation-level set instead of silently running at
-            // the session default (a SERIALIZABLE request must not be downgraded).
-            if (mysql_query(db_, set_sql.c_str()))
-                co_return unexpected(db_error(DbError::TransactionFailed));
-            if (mysql_query(db_, "START TRANSACTION"))
-                co_return unexpected(db_error(DbError::TransactionFailed));
-            slot_->in_txn = true;
-        }
-        state_ = ConnectionState::Transaction;
-        co_return std::make_unique<MysqlTransaction>(slot_);
-    }
-
-    Task<Result<void>> close() override {
-        state_ = ConnectionState::Idle;
-        co_return {};
-    }
-
-    Task<bool> ping() override {
-        std::lock_guard lock{mx_};
-        co_return mysql_ping(db_) == 0;
-    }
-
-private:
-    std::shared_ptr<MysqlSlot> slot_; // keepalive — declared first (init order)
-    MYSQL*               db_;
-    std::mutex&          mx_;
-    size_t               slot_idx_;
-    MysqlConnectionPool* pool_;
-    ConnectionState      state_{ConnectionState::Idle};
-};
-
-// ─── ConnectionPool ───────────────────────────────────────────────────────────
-
-class MysqlConnectionPool final : public IConnectionPool {
-public:
-    MysqlConnectionPool(MysqlDsn dsn, PoolConfig config)
-        : dsn_(std::move(dsn))
-        , max_size_(config.max_size > 0 ? config.max_size : 16)
-        , query_timeout_ms_(config.query_timeout_ms) {
-        const size_t min_sz = config.min_size > 0 ? config.min_size : 2;
-        std::lock_guard lock{mutex_};
-        for (size_t i = 0; i < min_sz; ++i) {
-            MYSQL* c = create_connection(dsn_, query_timeout_ms_);
-            if (!c) break;
-            idle_.push(slots_.size());
-            slots_.push_back(std::make_shared<MysqlSlot>(c));
-        }
-    }
-
-    ~MysqlConnectionPool() override = default;
-
-    [[nodiscard]] bool is_valid() const noexcept { return !slots_.empty(); }
-
-    Task<Result<std::unique_ptr<IConnection>>> acquire() override {
-        std::unique_lock lock{mutex_};
-
-        // 1. idle slot
-        if (!idle_.empty()) {
-            const size_t idx = idle_.front(); idle_.pop();
-            lock.unlock();
-
-            std::shared_ptr<MysqlSlot> slot = slots_[idx];
-            // Only ping connections idle for more than 30s (avoid pinging every acquire)
-            if (slot->needs_liveness_check() && mysql_ping(slot->conn) != 0) {
-                MYSQL* fresh = create_connection(dsn_, query_timeout_ms_);
-                if (!fresh) {
-                    lock.lock(); idle_.push(idx);
-                    co_return unexpected(db_error(DbError::ConnectionFailed));
-                }
-                mysql_close(slot->conn);
-                slot->conn = fresh;
-            }
-            active_.fetch_add(1, std::memory_order_relaxed);
-            co_return std::make_unique<MysqlConnection>(std::move(slot), idx, this);
-        }
-
-        // 2. create a new slot
-        if (slots_.size() < max_size_) {
-            const size_t idx = slots_.size();
-            slots_.push_back(nullptr); // reserve the index
-            lock.unlock();
-
-            MYSQL* c = create_connection(dsn_, query_timeout_ms_);
-            if (!c) {
-                lock.lock(); slots_.pop_back();
-                co_return unexpected(db_error(DbError::ConnectionFailed));
-            }
-            auto slot = std::make_shared<MysqlSlot>(c);
-            lock.lock();
-            slots_[idx] = slot;
-            lock.unlock();
-            active_.fetch_add(1, std::memory_order_relaxed);
-            co_return std::make_unique<MysqlConnection>(std::move(slot), idx, this);
-        }
-
-        // 3. pool exhausted → immediate error (synchronous driver)
-        co_return unexpected(db_error(DbError::PoolExhausted));
-    }
-
-    void release(size_t idx) noexcept {
-        active_.fetch_sub(1, std::memory_order_relaxed);
-        std::lock_guard lock{mutex_};
-        // If the pool was drained while this connection was checked out, its slot
-        // entry is gone — there is nothing to return to the idle list. The
-        // connection's own shared_ptr<MysqlSlot> already owns (and will free) the
-        // underlying MYSQL* + mutex, so no use-after-free occurs.
-        if (idx >= slots_.size() || !slots_[idx]) return;
-        slots_[idx]->mark_idle();
-        idle_.push(idx);
-    }
-
-    // return_connection is handled by the unique_ptr destructor path:
-    // ~MysqlConnection → release().
-    void return_connection(std::unique_ptr<IConnection>) noexcept override {}
-
-    size_t active_count() const noexcept override {
-        return active_.load(std::memory_order_relaxed);
-    }
-    size_t idle_count() const noexcept override {
-        std::lock_guard lock{mutex_}; return idle_.size();
-    }
-    size_t max_size() const noexcept override { return max_size_; }
-
-    Task<void> drain() override {
-        std::lock_guard lock{mutex_};
-        while (!idle_.empty()) idle_.pop();
-        slots_.clear();
-        active_.store(0, std::memory_order_relaxed);
-        co_return;
-    }
-
-private:
-    MysqlDsn                                  dsn_;
-    size_t                                    max_size_;
-    unsigned                                  query_timeout_ms_{0};
-    mutable std::mutex                        mutex_;
-    // shared_ptr so a connection checked out of the pool keeps its MysqlSlot
-    // (MYSQL* + mutex) alive even if drain() clears the pool concurrently —
-    // otherwise a live connection would dereference a freed Slot (use-after-free).
-    std::vector<std::shared_ptr<MysqlSlot>>   slots_;
-    std::queue<size_t>                        idle_;
-    std::atomic<size_t>                       active_{0};
-};
-
-// ─── MysqlConnection::~MysqlConnection implementation ─────────────────────────
-
-MysqlConnection::~MysqlConnection() {
-    // Roll back a transaction the holder left open (begin() with no commit/
-    // rollback) before the slot returns to the pool, so transaction state never
-    // bleeds into the next user of this pooled connection.  Only touches the wire
-    // when in_txn is set, so the normal path costs no extra round-trip.
-    if (slot_ && slot_->conn) {
-        std::lock_guard lk{slot_->mutex};
-        if (slot_->in_txn) {
-            mysql_query(slot_->conn, "ROLLBACK");
-            slot_->in_txn = false;
-        }
-    }
-    if (pool_) pool_->release(slot_idx_);
-}
-
-// ─── Driver ───────────────────────────────────────────────────────────────────
-
-class MysqlDriver final : public IDBDriver {
-public:
-    MysqlDriver()  { mysql_library_init(0, nullptr, nullptr); }
-    ~MysqlDriver() override { mysql_library_end(); }
-
-    std::string_view driver_name() const noexcept override { return "mysql"; }
-
-    bool accepts(std::string_view dsn) const noexcept override {
-        return dsn.starts_with("mysql://") || dsn.starts_with("mariadb://");
-    }
-
-    Task<Result<std::unique_ptr<IConnectionPool>>>
-    pool(std::string_view dsn, PoolConfig config) override {
-        auto parsed = parse_dsn(dsn);
-        auto p = std::make_unique<MysqlConnectionPool>(std::move(parsed),
-                                                        std::move(config));
-        if (!p->is_valid())
-            co_return unexpected(db_error(DbError::ConnectionFailed));
-        co_return p;
-    }
-};
-
-} // anonymous namespace
-
-std::unique_ptr<qbuem::db::IDBDriver> make_mysql_driver() {
-    return std::make_unique<MysqlDriver>();
-}
-
-} // namespace qbuem_routine
+} // namespace qbuem::db

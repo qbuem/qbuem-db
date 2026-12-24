@@ -175,15 +175,26 @@ TEST_F(PostgreSql, ManyRowsAndLargeOnes) {
 TEST_F(PostgreSql, RowsThatNobodyReads) {
   with([](IConnection &c) -> Task<void> {
     for (int i = 0; i < 20; ++i) {
-      auto r = co_await c.query("SELECT g FROM generate_series(1,20000) g");
+      auto r = co_await c.query("SELECT g FROM generate_series(1,200000) g");
       EXPECT_NE(co_await (*r)->next(), nullptr);
       if (i % 2 == 0) continue; // dropped
       // They are still open: the new query fails, and they stay.
       EXPECT_EQ((co_await c.query("SELECT 1")).error(), DbError::Busy);
       int n = 1;
       while (co_await (*r)->next()) ++n;
-      EXPECT_EQ(n, 20000);
+      EXPECT_EQ(n, 200000);
       EXPECT_EQ(co_await all(c, "SELECT 1"), "i1");
+    }
+    // Not so many: they are kept, whether they have come already or not.
+    for (int i = 0; i < 20; ++i) {
+      auto r = co_await c.query("SELECT g, pg_sleep(CASE WHEN g = 900 THEN 0.01 ELSE 0 END) FROM generate_series(1,3000) g");
+      const IRow *row = co_await (*r)->next();
+      EXPECT_EQ(co_await all(c, "SELECT 1"), "i1");
+      EXPECT_EQ(show(row->get(uint16_t{0})), "i1");
+      int n = 1;
+      while (co_await (*r)->next()) ++n;
+      EXPECT_EQ(n, 3000);
+      EXPECT_FALSE((*r)->error());
     }
     // One row, and nobody asked for the end: that is no obstacle.
     for (int i = 0; i < 50; ++i) {
@@ -194,6 +205,35 @@ TEST_F(PostgreSql, RowsThatNobodyReads) {
       EXPECT_EQ(co_await (*r)->next(), nullptr);
       EXPECT_FALSE((*r)->error());
     }
+  });
+}
+
+TEST_F(PostgreSql, RowsOutliveTheUseOfTheConnection) {
+  with_pool({.min_size = 1, .max_size = 1}, [](IConnectionPool &pool) -> Task<void> {
+    std::unique_ptr<IResultSet> few;
+    std::unique_ptr<IResultSet> many;
+    const IRow *row = nullptr;
+    {
+      auto c = co_await pool.acquire();
+      few = std::move(*co_await (*c)->query("SELECT 'a' UNION ALL SELECT 'b'"));
+      row = co_await few->next();
+    }
+    {
+      auto c = co_await pool.acquire();
+      many = std::move(*co_await (*c)->query("SELECT generate_series(1,200000)"));
+      EXPECT_NE(co_await many->next(), nullptr);
+    }
+    auto c = co_await pool.acquire();
+    EXPECT_EQ(co_await all(**c, "SELECT 1"), "i1");
+    EXPECT_EQ(show(row->get(uint16_t{0})), "'a'");
+    EXPECT_EQ(show((co_await few->next())->get(uint16_t{0})), "'b'");
+    EXPECT_EQ(co_await few->next(), nullptr);
+    EXPECT_FALSE(few->error());
+    int n = 1; // the pool has not given that connection to anybody else
+    while (co_await many->next()) ++n;
+    EXPECT_EQ(n, 200000);
+    EXPECT_FALSE(many->error());
+    EXPECT_EQ(co_await all(**c, "SELECT 2"), "i2");
   });
 }
 

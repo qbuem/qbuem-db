@@ -1,6 +1,7 @@
 #include <qbuem/db/postgresql_driver.hpp>
 
 #include "detail/numbers.hpp"
+#include "detail/statement_cache.hpp"
 #include "detail/until.hpp"
 
 #include <qbuem/core/awaiters.hpp>
@@ -14,11 +15,10 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
-#include <list>
+#include <deque>
 #include <netdb.h>
 #include <string>
 #include <sys/socket.h>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -43,6 +43,7 @@ constexpr int kRowsAtOnce = 256;
 constexpr size_t kStatements = 128;
 constexpr size_t kLongestCached = 16 * 1024;
 constexpr size_t kCloseAtOnce = 16; ///< Statements that are not needed any more are closed together.
+constexpr size_t kMostUnread = size_t{1024} * 1024; ///< Of rows, for whom the next query waits.
 constexpr uint32_t kGraceMs = 1000; ///< For the server, to report the time-out itself.
 
 struct Clear {
@@ -72,42 +73,20 @@ struct Prepared {
   bool was_used = false;
 };
 
-/// The statements of a session, those used last in front.
-class Statements {
+class Statements : detail::StatementCache<Prepared> {
 public:
-  explicit Statements(size_t most) : most_(most) {}
+  using StatementCache::is_on;
+  using StatementCache::StatementCache;
   std::shared_ptr<Prepared> get(std::string_view sql) {
-    if (const auto it = by_text_.find(sql); it != by_text_.end()) {
-      order_.splice(order_.begin(), order_, it->second);
-      return *it->second;
-    }
-    auto p = std::make_shared<Prepared>();
-    p->sql = sql;
-    if (order_.size() >= most_) evict();
-    order_.push_front(p);
-    by_text_.emplace(p->sql, order_.begin());
-    return p;
+    return StatementCache::get(sql, [this](Prepared &p) {
+      if (p.is_ready) unused.push_back(p.name);
+    });
   }
   void name(Prepared &p) { p.name = "qdb_" + std::to_string(++named_); }
-  [[nodiscard]] bool is_on() const noexcept { return most_ != 0; }
   std::vector<std::string> unused; ///< Names that the server still has to be told to forget.
 
 private:
-  void evict() {
-    for (auto it = std::prev(order_.end());; --it) {
-      if (it->use_count() == 1) { // else an IStatement has it
-        if ((*it)->is_ready) unused.push_back((*it)->name);
-        by_text_.erase((*it)->sql);
-        order_.erase(it);
-        return;
-      }
-      if (it == order_.begin()) return;
-    }
-  }
-  size_t most_;
   uint64_t named_ = 0;
-  std::list<std::shared_ptr<Prepared>> order_;
-  std::unordered_map<std::string_view, std::list<std::shared_ptr<Prepared>>::iterator> by_text_;
 };
 
 /// The parameters of a query as libpq wants them. The memory is kept for the next one.
@@ -472,7 +451,7 @@ public:
 
   Step<const IRow *> next() override {
     if (row_.next()) return &row_;
-    if (stash_ == nullptr && has_more_) {
+    if (stash_.empty() && has_more_) {
       if (s_->is_running) {
         error_ = DbError::Busy;
         return static_cast<const IRow *>(nullptr);
@@ -500,7 +479,8 @@ public:
       case PGRES_TUPLES_CHUNK:
 #endif
         count(r.get()); // the last one may have it
-        stash_ = std::move(r);
+        unread_ += PQresultMemorySize(r.get());
+        stash_.push_back(std::move(r));
         return true;
       case PGRES_TUPLES_OK: count(r.get()); break; // the last one, always without rows
       default:
@@ -513,7 +493,15 @@ public:
     }
     return false;
   }
-  [[nodiscard]] bool has_stash() const noexcept { return stash_ != nullptr; }
+  /// Another thread may use the session next. The rows that have come are ours.
+  void let_go() noexcept {
+    if (s_->skip_answer()) s_->is_unanswered = false;
+    else s_->is_unanswered = true;
+    error_ = DbError::ConnectionLost;
+    end();
+  }
+  /// How much memory the rows take that nobody has asked for.
+  [[nodiscard]] size_t unread() const noexcept { return unread_; }
   void lose(std::error_code e) {
     error_ = s_->lost(e);
     end();
@@ -533,8 +521,10 @@ private:
     co_return self->first_of_stash();
   }
   const IRow *first_of_stash() noexcept {
-    if (stash_ == nullptr) return nullptr;
-    row_.set(std::move(stash_));
+    if (stash_.empty()) return nullptr;
+    unread_ -= PQresultMemorySize(stash_.front().get());
+    row_.set(std::move(stash_.front()));
+    stash_.pop_front();
     return row_.next() ? &row_ : nullptr;
   }
   void end() noexcept {
@@ -548,21 +538,24 @@ private:
 
   SessionPtr s_;
   Row row_;
-  Res stash_; ///< The rows after those in `row_`.
+  std::deque<Res> stash_; ///< The rows after those in `row_`.
+  size_t unread_ = 0;
   std::error_code error_;
   uint64_t affected_ = 0;
   bool has_more_;
 };
 
-/// Another query is to begin while somebody still holds the rows of the last. That is all right if
-/// those were all; if not, they must not disappear, and it is the new query that fails.
+/// Another query is to begin while somebody still holds the rows of the last. They must not
+/// disappear: they are kept for them, but not without end. Beyond that it is the new query that fails.
 Task<std::error_code> read_on(Session &s) {
   Running running(s);
-  while (s.open != nullptr && !s.open->has_stash() && !s.open->pull())
+  while (s.open != nullptr && s.open->unread() <= kMostUnread) {
+    if (s.open->pull()) continue;
     if (const auto e = co_await answer(s)) {
       if (s.open != nullptr) s.open->lose(e);
       co_return s.lost(e);
     }
+  }
   running.is_over = s.open == nullptr && !s.is_unanswered;
   if (s.open == nullptr) co_return std::error_code{};
   s.error = "the rows of the last query have not all been read";
@@ -844,7 +837,9 @@ public:
     }(s_);
   }
   void rest() noexcept override {
-    if (s_) s_->leave_thread();
+    if (!s_) return;
+    if (s_->open != nullptr) s_->open->let_go();
+    s_->leave_thread();
   }
   [[nodiscard]] std::string_view error_message() const noexcept override { return s_ ? std::string_view(s_->error) : std::string_view{}; }
 

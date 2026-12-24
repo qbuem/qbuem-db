@@ -1,48 +1,68 @@
 #pragma once
 
 /**
- * @file db/mysql_driver.hpp
- * @brief MySQL / MariaDB driver — qbuem::db::IDBDriver implementation.
+ * @file qbuem/db/mysql_driver.hpp
+ * @brief MySQL (5.7 and later) and MariaDB (10.2 and later) without blocking a thread.
  *
- * Uses the system libmysqlclient.
- *   apt install libmysqlclient-dev   (Debian/Ubuntu)
- *   dnf install mysql-devel          (RHEL/Fedora)
+ * It speaks the protocol of the server itself: no other library is needed.
  *
- * DSN format:
- *   mysql://user:password@host:port/dbname
- *   mysql://user:password@host/dbname        (default port 3306)
- *   mysql://user@host/dbname                 (no password)
+ * @code
+ * auto driver = qbuem::db::make_mysql_driver();
+ * auto pool = co_await driver->pool("mysql://user:password@db.example.com/shop", {.max_size = 8});
+ * auto conn = co_await (*pool)->acquire();
+ * const Value id[] = {42};
+ * auto rows = co_await (*conn)->query("SELECT name FROM users WHERE id = ?", id);
+ * @endcode
  *
- * Cloud compatibility:
- *   - Amazon RDS for MySQL / Aurora MySQL
- *   - Google Cloud SQL (MySQL)
- *   - Azure Database for MySQL
- *   - PlanetScale (MySQL compatible)
- *   - TiDB Cloud (MySQL compatible)
+ * ## DSN
+ * `mysql://user:password@host:3306/database?name=value&...`, also with `mariadb://`.
  *
- * Features:
- *   - Multi-connection pool (honors PoolConfig.max_size)
- *   - Prepared statement support (MYSQL_STMT)
- *   - Transaction / savepoint support
- *   - Automatic PostgreSQL $N placeholder → MySQL ? conversion
- *   - TLS/SSL connection support (add ssl=true to the DSN)
- *   - UTF8MB4 default character set
+ * | Parameter              | Value                                                                       |
+ * |------------------------|-----------------------------------------------------------------------------|
+ * | `socket`               | Path of a Unix socket, in place of host and port.                           |
+ * | `tls`                  | `disabled`, `preferred`: if the server can; `required`: encrypted, but it may be anyone; `verify`: with the certificate checked. Default: `preferred`, and `disabled` on this machine. |
+ * | `ca`                   | File with the CA for `verify`, in place of those of the system.              |
+ * | `public_key_retrieval` | `true`: without TLS, encrypt the password with a key that the server sends. Whoever is in between can read it then, so only this machine is trusted without being asked. |
+ * | `statement_cache`      | How many prepared statements a connection keeps. Default 128, 0: none.       |
  *
- * Note: the MySQL C API is synchronous and blocking.
- *       This driver uses a dedicated MYSQL* handle per connection and
- *       processes concurrent queries through the connection pool.
- *       For high-load asynchronous environments, the PostgreSQL driver is recommended.
+ * ## Statements
+ * Placeholders are `?`, or `$1`, `$2`... as with PostgreSQL. With parameters a statement is prepared,
+ * and stays so: from the second time on it takes one round trip. Without parameters it is sent as text.
+ *
+ * ## Values
+ * | MySQL                                   | `Value`                                              |
+ * |-----------------------------------------|------------------------------------------------------|
+ * | TINYINT (BOOLEAN) to BIGINT, YEAR, BIT  | `int64_t`; BIGINT UNSIGNED above its range: text     |
+ * | FLOAT, DOUBLE                           | `double`                                             |
+ * | DECIMAL                                 | text, with all digits                                |
+ * | DATE, TIME, DATETIME, TIMESTAMP         | text as the server writes it                         |
+ * | CHAR, VARCHAR, TEXT, ENUM, SET, JSON    | text, always UTF-8                                   |
+ * | BINARY, VARBINARY, BLOB, GEOMETRY       | `BufferView`                                         |
+ *
+ * ## What is different from PostgreSQL
+ * - A failed statement does not undo a transaction, except a deadlock: after one, everything up to
+ *   `rollback()` gives `DbError::TransactionFailed`, and so does `commit()`.
+ * - CREATE, ALTER, DROP and the like commit what came before them in a transaction. What follows is
+ *   in a new one, which `commit()` or `rollback()` ends.
+ * - The number of rows is that of the rows an UPDATE has found, also those that had the value already.
+ * - `begin(level)` sets the level for the session, if it is not the one of the last time.
+ * - Of a procedure that gives several results the first is returned.
+ * - `query_timeout_ms` is also given to the server: MySQL stops a SELECT in time, MariaDB any statement.
  */
 
+#include <qbuem/db/db_error.hpp>
 #include <qbuem/db/driver.hpp>
+
 #include <memory>
 
+namespace qbuem::db {
+
+/** @brief The driver. It may be destroyed before its pools. */
+std::unique_ptr<IDBDriver> make_mysql_driver();
+
+} // namespace qbuem::db
+
+/// The namespace of versions before 3.
 namespace qbuem_routine {
-
-/**
- * @brief MySQL/MariaDB driver factory.
- * Use the returned driver directly or register it in the registry.
- */
-std::unique_ptr<qbuem::db::IDBDriver> make_mysql_driver();
-
+using qbuem::db::make_mysql_driver;
 } // namespace qbuem_routine
