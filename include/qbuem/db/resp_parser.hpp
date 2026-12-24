@@ -99,7 +99,7 @@ public:
     while (true) {
       if (text_ != nullptr) {
         if (!read_text(data)) return is_garbage_ ? Got::Garbage : Got::Nothing;
-      } else {
+      } else if (!take_short(data)) {
         std::string_view line;
         if (!read_line(data, line)) return is_garbage_ ? Got::Garbage : Got::Nothing;
         const bool complete = read_head(line);
@@ -138,6 +138,24 @@ private:
   bool garbage() noexcept {
     is_garbage_ = true;
     return false;
+  }
+
+  /// Most of what comes: a string of less than 1000 bytes that is there as a whole.
+  bool take_short(std::string_view &data) {
+    if (data.size() < 6 || data.front() != '$' || !line_.empty()) return false;
+    size_t n = 0;
+    size_t at = 1;
+    for (; at < 4; ++at) {
+      const auto digit = static_cast<unsigned char>(data[at] - '0');
+      if (digit > 9) break;
+      n = n * 10 + digit;
+    }
+    if (at == 1 || data[at] != '\r' || data[at + 1] != '\n') return false;
+    at += 2;
+    if (data.size() < at + n + 2 || data[at + n] != '\r' || data[at + n + 1] != '\n') return false;
+    next().v_.emplace<std::string>(data.data() + at, n);
+    data.remove_prefix(at + n + 2);
+    return true;
   }
 
   /// A line without its end. Usually all of it is in `data`.
