@@ -603,11 +603,12 @@ TEST(SqliteFile, LocksOfOthers) {
       auto waits = code(**conn, "INSERT INTO t VALUES (3)");
       waits.start();
       co_await sleep(50);
-      EXPECT_EQ(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+      // Elsewhere: it waits for the disk.
+      std::jthread commits([other] { EXPECT_EQ(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK); });
       EXPECT_EQ(co_await waits, std::error_code{});
       over = true;
       co_await watching;
-      EXPECT_LT(longest, kShort);
+      EXPECT_LT(longest, 500ms); // waiting for a lock on this thread would take the whole second
       EXPECT_EQ(co_await all(**conn, "SELECT count(*) FROM t"), "i2");
       sqlite3_close(other);
     }
