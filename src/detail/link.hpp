@@ -148,14 +148,12 @@ private:
   }
   /// In the way of recv().
   ssize_t read_secure(std::span<char> room) {
-    qbuem::detail::t_immediate_io = 0; // it would say "not now" after many: we count ourselves
-    auto now = s_->secure->read(std::as_writable_bytes(room));
-    if (!now.await_ready()) { // OpenSSL has seen EAGAIN. The task has not begun.
+    const auto n = s_->secure->try_read(std::as_writable_bytes(room));
+    if (n) return static_cast<ssize_t>(*n);
+    if (n.error() == std::errc::operation_would_block) {
       errno = EAGAIN;
       return -1;
     }
-    const auto n = now.await_resume();
-    if (n) return static_cast<ssize_t>(*n);
     s_->broken = n.error();
     errno = EPROTO;
     return -1;
