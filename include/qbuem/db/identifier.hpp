@@ -5,6 +5,7 @@
  * @brief Names in SQL. They cannot be parameters, so they have to be looked at before they go into the text.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 
@@ -13,9 +14,7 @@ namespace qbuem::db {
 /** @brief `[A-Za-z_][A-Za-z0-9_]*`, at most 128 of them. */
 [[nodiscard]] constexpr bool is_safe_ident(std::string_view s) noexcept {
   if (s.empty() || s.size() > 128 || (s.front() >= '0' && s.front() <= '9')) return false;
-  for (const char c : s)
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-  return true;
+  return std::ranges::all_of(s, [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
 /** @brief Without the quotes around it, if there are: "name" or `name`. */

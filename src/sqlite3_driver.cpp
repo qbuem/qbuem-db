@@ -438,7 +438,7 @@ public:
     // Often there is no need to wake up a thread only for it to stand in line.
     const bool may_wait = job_->writes && !(was_idle && s.has_turn);
     const bool in_line = may_wait && was_idle && !s.database->turn.enter(job_);
-    if (may_wait && !(was_idle && !in_line) && job_->deadline != kNever) {
+    if (may_wait && (!was_idle || in_line) && job_->deadline != kNever) {
       auto t = r->register_timer(std::max(job_->deadline - Clock::now(), Clock::duration(0)), [this](int) {
         timer_ = -1;
         give_up();

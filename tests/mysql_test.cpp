@@ -5,6 +5,7 @@
 #include <qbuem/db/mysql_driver.hpp>
 #include <qbuem/db/transaction.hpp>
 
+#include "liar.hpp"
 #include "on_reactor.hpp"
 
 #include <cmath>
@@ -869,29 +870,7 @@ TEST_P(MySqlOnly, TheCertificateIsChecked) {
 
 // ── A server that does not behave ────────────────────────────────────────────────────────────────
 
-class Liar {
-public:
-  explicit Liar(std::vector<std::string> answers) : answers_(std::move(answers)) {
-    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    EXPECT_EQ(::bind(listener_, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
-    EXPECT_EQ(::listen(listener_, 8), 0);
-    socklen_t size = sizeof(a);
-    (void)::getsockname(listener_, reinterpret_cast<sockaddr *>(&a), &size);
-    port = ntohs(a.sin_port);
-    thread_ = std::thread([this] { serve(); });
-  }
-  Liar(const Liar &) = delete;
-  Liar &operator=(const Liar &) = delete;
-  ~Liar() {
-    ::shutdown(listener_, SHUT_RDWR);
-    ::close(listener_);
-    thread_.join();
-  }
-  uint16_t port = 0;
-
+struct My {
   static std::string packet(uint8_t number, std::string_view payload) {
     std::string s;
     mysql::store(s, static_cast<uint32_t>(payload.size()) | uint32_t{number} << 24U);
@@ -907,37 +886,14 @@ public:
     p.append(10, '\0');
     return packet(0, p + "123456789012\0"s + "caching_sha2_password\0"s);
   }
-
-private:
-  void serve() {
-    while (true) {
-      const int c = ::accept(listener_, nullptr, nullptr);
-      if (c < 0) return;
-      const timeval limit{.tv_sec = 5, .tv_usec = 0};
-      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
-      std::array<char, 4096> b{};
-      for (const std::string &a : answers_) {
-        // In two pieces, so that each border is met.
-        const size_t half = a.size() / 2;
-        (void)!::send(c, a.data(), half, 0);
-        std::this_thread::sleep_for(2ms);
-        (void)!::send(c, a.data() + half, a.size() - half, 0);
-        if (::recv(c, b.data(), b.size(), 0) <= 0) break;
-      }
-      ::close(c);
-    }
-  }
-  std::vector<std::string> answers_;
-  int listener_ = -1;
-  std::thread thread_;
 };
 
 TEST(MySqlLiar, NothingWorseThanAnError) {
   using namespace std::string_literals;
-  const std::string ok = Liar::packet(2, "\0\0\0\2\0\0\0"s);
-  const std::string ok1 = Liar::packet(1, "\0\0\0\2\0\0\0"s);
+  const std::string ok = My::packet(2, "\0\0\0\2\0\0\0"s);
+  const std::string ok1 = My::packet(1, "\0\0\0\2\0\0\0"s);
   const std::string column = "\3def\0\0\0\1a\0\x0c\x2d\0\1\0\0\0\x08\0\0\0\0\0"s;
-  const auto rows = [&](const std::string &row) { return Liar::packet(1, "\1") + Liar::packet(2, column) + Liar::packet(3, row); };
+  const auto rows = [&](const std::string &row) { return My::packet(1, "\1") + My::packet(2, column) + My::packet(3, row); };
   struct Case {
     std::vector<std::string> answers;
     DbError expected;
@@ -945,23 +901,23 @@ TEST(MySqlLiar, NothingWorseThanAnError) {
   };
   const Case cases[] = {
       {{"HTTP/1.1 400 Bad Request\r\n\r\n"}, DbError::ConnectionFailed, "another protocol"},
-      {{Liar::packet(0, "\x0a")}, DbError::ConnectionFailed, "a short greeting"},
-      {{Liar::packet(0, "\xff\x10\x04Too many connections")}, DbError::ConnectionFailed, "full"},
-      {{Liar::greeting(), Liar::packet(2, "\xfe")}, DbError::AuthenticationFailed, "an old password"},
-      {{Liar::greeting(), Liar::packet(2, "\xfemysql_clear_password\0"s)}, DbError::AuthenticationFailed, "wants the password in the clear"},
-      {{Liar::greeting(), Liar::packet(2, "\1\4"), Liar::packet(4, "\1no key")}, DbError::AuthenticationFailed, "a wrong key"},
-      {{Liar::greeting(), Liar::packet(7, "\0\0\0\2\0\0\0"s)}, DbError::ConnectionFailed, "a wrong number"},
-      {{Liar::greeting(), ok}, DbError::ConnectionFailed, "gone before the first command"},
+      {{My::packet(0, "\x0a")}, DbError::ConnectionFailed, "a short greeting"},
+      {{My::packet(0, "\xff\x10\x04Too many connections")}, DbError::ConnectionFailed, "full"},
+      {{My::greeting(), My::packet(2, "\xfe")}, DbError::AuthenticationFailed, "an old password"},
+      {{My::greeting(), My::packet(2, "\xfemysql_clear_password\0"s)}, DbError::AuthenticationFailed, "wants the password in the clear"},
+      {{My::greeting(), My::packet(2, "\1\4"), My::packet(4, "\1no key")}, DbError::AuthenticationFailed, "a wrong key"},
+      {{My::greeting(), My::packet(7, "\0\0\0\2\0\0\0"s)}, DbError::ConnectionFailed, "a wrong number"},
+      {{My::greeting(), ok}, DbError::ConnectionFailed, "gone before the first command"},
       // From here on the connection works, and the query does not.
-      {{Liar::greeting(), ok, ok1, Liar::packet(1, "")}, DbError::ConnectionLost, "an empty answer"},
-      {{Liar::greeting(), ok, ok1, Liar::packet(1, "\xfb/etc/passwd")}, DbError::ConnectionLost, "wants a file"},
-      {{Liar::greeting(), ok, ok1, Liar::packet(2, "\1")}, DbError::ConnectionLost, "a wrong number"},
-      {{Liar::greeting(), ok, ok1, Liar::packet(1, "\xfe\xff\xff\xff\xff\xff\xff\xff\x7f")}, DbError::ConnectionLost, "too many columns"},
-      {{Liar::greeting(), ok, ok1, Liar::packet(1, "\1") + Liar::packet(2, "\3de")}, DbError::ConnectionLost, "half a column"},
-      {{Liar::greeting(), ok, ok1, rows("\x09zz")}, DbError::ConnectionLost, "a row that is too short"},
-      {{Liar::greeting(), ok, ok1, rows("\1" "1\1" "2")}, DbError::ConnectionLost, "a row that is too long"},
-      {{Liar::greeting(), ok, ok1, rows("\1" "1")}, DbError::ConnectionLost, "no end"},
-      {{Liar::greeting(), ok, ok1, Liar::packet(0, "\xff\xbf\x0f#HY000idle for too long")}, DbError::ConnectionLost, "an error out of turn"},
+      {{My::greeting(), ok, ok1, My::packet(1, "")}, DbError::ConnectionLost, "an empty answer"},
+      {{My::greeting(), ok, ok1, My::packet(1, "\xfb/etc/passwd")}, DbError::ConnectionLost, "wants a file"},
+      {{My::greeting(), ok, ok1, My::packet(2, "\1")}, DbError::ConnectionLost, "a wrong number"},
+      {{My::greeting(), ok, ok1, My::packet(1, "\xfe\xff\xff\xff\xff\xff\xff\xff\x7f")}, DbError::ConnectionLost, "too many columns"},
+      {{My::greeting(), ok, ok1, My::packet(1, "\1") + My::packet(2, "\3de")}, DbError::ConnectionLost, "half a column"},
+      {{My::greeting(), ok, ok1, rows("\x09zz")}, DbError::ConnectionLost, "a row that is too short"},
+      {{My::greeting(), ok, ok1, rows("\1" "1\1" "2")}, DbError::ConnectionLost, "a row that is too long"},
+      {{My::greeting(), ok, ok1, rows("\1" "1")}, DbError::ConnectionLost, "no end"},
+      {{My::greeting(), ok, ok1, My::packet(0, "\xff\xbf\x0f#HY000idle for too long")}, DbError::ConnectionLost, "an error out of turn"},
   };
   Loop loop;
   const auto driver = make_mysql_driver();

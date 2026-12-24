@@ -8,7 +8,7 @@ OUT=${OUT:-$(mktemp -d)}
 one() {
   local name
   name=$(basename "$1" .cpp)
-  if ! $CXX -std=c++23 -g -O1 -fexperimental-library -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Iinclude -I"$STACK/include" "$1" -o "$OUT/$name" 2> "$OUT/$name.log"; then
+  if ! $CXX -std=c++23 ${CXXFLAGS:-} -g -O1 -fexperimental-library -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Iinclude -I"$STACK/include" "$1" -o "$OUT/$name" 2> "$OUT/$name.log"; then
     echo "  ✗ $name does not compile"; cat "$OUT/$name.log"; return 1
   fi
   mkdir -p "$OUT/corpus_$name"

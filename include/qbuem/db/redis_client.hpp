@@ -15,6 +15,7 @@
  * auto b = (*redis)->incr("hits");
  * use(co_await a, co_await b);
  *
+ * co_await (*redis)->mset({{"a", "1"}, {"b", "2"}});           // or a map, or any range
  * auto n = co_await (*redis)->call<int64_t>("BITCOUNT", key, 0, -1);    // any other command
  * @endcode
  *
@@ -53,6 +54,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -123,6 +125,10 @@ concept Pair = requires(const T &p) { p.first; p.second; };
 /// One argument, or a range of which each element is one or two.
 template <typename T>
 concept Argument = Text<T> || Number<T> || Pair<T> || std::ranges::sized_range<T>;
+
+/// What a list in braces is, `{"a", "b"}` or `{{"a", "1"}, {"b", "2"}}`: nothing is copied.
+using Texts = std::initializer_list<std::string_view>;
+using Pairs = std::initializer_list<std::pair<std::string_view, std::string_view>>;
 
 void put_double(std::string &out, double v);
 inline void put_text(std::string &out, std::string_view s) {
@@ -347,6 +353,7 @@ public:
   }
   /** @brief The same with a command whose length is known only at run time. */
   Call<RedisValue> command(const std::vector<std::string> &args);
+  Call<RedisValue> command(std::initializer_list<std::string_view> args);
 
   /** @brief The text of the error that `co_await` has just returned, until the next one. */
   [[nodiscard]] std::string_view error_message() const noexcept;
@@ -369,12 +376,12 @@ public:
   Call<bool> set(std::string_view key, std::string_view value, const SetOptions &options);
   Call<bool> setnx(std::string_view key, std::string_view value) { return call<bool>("SETNX", key, value); }
   Call<std::optional<std::string>> getdel(std::string_view key) { return call<std::optional<std::string>>("GETDEL", key); }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<std::vector<std::optional<std::string>>> mget(const R &keys) {
     return call<std::vector<std::optional<std::string>>>("MGET", keys);
   }
   /** @param pairs A map, or a vector of pairs. */
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Pairs>
   Call<void> mset(const R &pairs) {
     return call<void>("MSET", pairs);
   }
@@ -388,11 +395,11 @@ public:
   // ── Keys ───────────────────────────────────────────────────────────────────
 
   /** @param keys One, or a range of them. */
-  template <detail::Argument K>
+  template <detail::Argument K = detail::Texts>
   Call<int64_t> del(const K &keys) {
     return call<int64_t>("DEL", keys);
   }
-  template <detail::Argument K>
+  template <detail::Argument K = detail::Texts>
   Call<int64_t> unlink(const K &keys) {
     return call<int64_t>("UNLINK", keys);
   }
@@ -420,19 +427,19 @@ public:
   /** @returns Whether the field is new. */
   Call<bool> hset(std::string_view key, std::string_view field, std::string_view value) { return call<bool>("HSET", key, field, value); }
   /** @returns How many of the fields are new. */
-  template <std::ranges::sized_range R>
+  template <std::ranges::sized_range R = detail::Pairs>
   Call<int64_t> hset(std::string_view key, const R &pairs) {
     return call<int64_t>("HSET", key, pairs);
   }
   Call<bool> hsetnx(std::string_view key, std::string_view field, std::string_view value) { return call<bool>("HSETNX", key, field, value); }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<std::vector<std::optional<std::string>>> hmget(std::string_view key, const R &fields) {
     return call<std::vector<std::optional<std::string>>>("HMGET", key, fields);
   }
   Call<std::vector<std::pair<std::string, std::string>>> hgetall(std::string_view key) {
     return call<std::vector<std::pair<std::string, std::string>>>("HGETALL", key);
   }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> hdel(std::string_view key, const R &fields) {
     return call<int64_t>("HDEL", key, fields);
   }
@@ -444,11 +451,11 @@ public:
 
   // ── Lists ──────────────────────────────────────────────────────────────────
 
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> lpush(std::string_view key, const R &values) {
     return call<int64_t>("LPUSH", key, values);
   }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> rpush(std::string_view key, const R &values) {
     return call<int64_t>("RPUSH", key, values);
   }
@@ -465,11 +472,11 @@ public:
    * @param wait 0: for ever.
    * @returns The key and the value, or nothing if the time is up.
    */
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<std::optional<std::pair<std::string, std::string>>> blpop(const R &keys, std::chrono::milliseconds wait) {
     return issue<std::optional<std::pair<std::string, std::string>>>(blocking(wait), "BLPOP", keys, seconds(wait));
   }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<std::optional<std::pair<std::string, std::string>>> brpop(const R &keys, std::chrono::milliseconds wait) {
     return issue<std::optional<std::pair<std::string, std::string>>>(blocking(wait), "BRPOP", keys, seconds(wait));
   }
@@ -481,11 +488,11 @@ public:
 
   // ── Sets ───────────────────────────────────────────────────────────────────
 
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> sadd(std::string_view key, const R &members) {
     return call<int64_t>("SADD", key, members);
   }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> srem(std::string_view key, const R &members) {
     return call<int64_t>("SREM", key, members);
   }
@@ -497,7 +504,7 @@ public:
 
   Call<int64_t> zadd(std::string_view key, double score, std::string_view member) { return call<int64_t>("ZADD", key, score, member); }
   Call<double> zincrby(std::string_view key, double delta, std::string_view member) { return call<double>("ZINCRBY", key, delta, member); }
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<int64_t> zrem(std::string_view key, const R &members) {
     return call<int64_t>("ZREM", key, members);
   }
@@ -517,7 +524,7 @@ public:
 
   // ── Scripts, messages, the server ──────────────────────────────────────────
 
-  template <typename T = RedisValue, detail::Argument K, detail::Argument A>
+  template <typename T = RedisValue, detail::Argument K = detail::Texts, detail::Argument A = detail::Texts>
   Call<T> eval(std::string_view script, const K &keys, const A &args) {
     return call<T>("EVAL", script, detail::count(keys), keys, args);
   }
@@ -548,7 +555,7 @@ public:
    * For this and `multi()` the connection must belong to one coroutine alone. If it breaks, the
    * next transaction fails with `ConnectionLost`, because nobody has watched meanwhile.
    */
-  template <detail::Argument R>
+  template <detail::Argument R = detail::Texts>
   Call<void> watch(const R &keys) {
     watch_or_multi();
     return call<void>("WATCH", keys);

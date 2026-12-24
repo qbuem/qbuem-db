@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@ struct Dsn {
   std::string password;
   std::string host; ///< An IPv6 address without its brackets.
   uint16_t port = 0;
+  std::vector<std::pair<std::string, uint16_t>> others; ///< More hosts and ports, after commas.
   std::string path; ///< After the '/'.
   std::vector<std::pair<std::string, std::string>> parameters;
 
@@ -58,20 +60,14 @@ struct Dsn {
       if (!decode(s.substr(slash + 1), d.path)) return fail("wrong % in the path of a DSN");
       s = s.substr(0, slash);
     }
-    if (s.starts_with('[')) {
-      const size_t end = s.find(']');
-      if (end == std::string_view::npos) return fail("a [ without ] in a DSN");
-      d.host = s.substr(1, end - 1);
-      s.remove_prefix(end + 1);
-      if (!s.empty() && s.front() != ':') return fail("only a port can follow a ]");
-    } else {
-      const size_t c = s.find(':');
-      if (!decode(s.substr(0, c), d.host)) return fail("wrong % in the host of a DSN");
-      s.remove_prefix(c == std::string_view::npos ? s.size() : c);
-    }
-    if (!s.empty()) {
-      s.remove_prefix(1);
-      if (!number(s, d.port) || d.port == 0) return fail("the port of a DSN is a number from 1 to 65535");
+    for (bool is_first = true;; is_first = false) {
+      const size_t comma = std::min(s.find(','), s.size());
+      std::pair<std::string, uint16_t> one;
+      if (const char *wrong = host_and_port(s.substr(0, comma), one)) return fail(wrong);
+      if (is_first) std::tie(d.host, d.port) = std::move(one);
+      else d.others.push_back(std::move(one));
+      if (comma == s.size()) break;
+      s.remove_prefix(comma + 1);
     }
     return d;
   }
@@ -83,6 +79,24 @@ struct Dsn {
   }
 
 private:
+  /// Says what is wrong, or nothing.
+  static const char *host_and_port(std::string_view s, std::pair<std::string, uint16_t> &to) {
+    if (s.starts_with('[')) {
+      const size_t end = s.find(']');
+      if (end == std::string_view::npos) return "a [ without ] in a DSN";
+      to.first = s.substr(1, end - 1);
+      s.remove_prefix(end + 1);
+      if (!s.empty() && s.front() != ':') return "only a port can follow a ]";
+    } else {
+      const size_t c = s.find(':');
+      if (!decode(s.substr(0, c), to.first)) return "wrong % in the host of a DSN";
+      s.remove_prefix(c == std::string_view::npos ? s.size() : c);
+    }
+    if (s.empty()) return nullptr;
+    s.remove_prefix(1);
+    if (!number(s, to.second) || to.second == 0) return "the port of a DSN is a number from 1 to 65535";
+    return nullptr;
+  }
   static int hex(char c) noexcept {
     if (c >= '0' && c <= '9') return c - '0';
     c = static_cast<char>(c | 0x20);

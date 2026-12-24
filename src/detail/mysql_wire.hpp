@@ -2,6 +2,7 @@
 
 /// The client/server protocol of MySQL and MariaDB, without the socket: bytes in, answers out.
 
+#include "inbox.hpp"
 #include "numbers.hpp"
 
 #include <qbuem/db/value.hpp>
@@ -106,23 +107,8 @@ struct Reader {
 
 // ── Bytes that have come ─────────────────────────────────────────────────────────────────────────
 
-/// Payloads are views into it. They are valid until `room()` is called.
-class Inbox {
+class Inbox : public detail::Inbox {
 public:
-  /// Where to read to.
-  std::span<char> room() {
-    if (begin_ == end_ && !pinned_) begin_ = end_ = 0;
-    const size_t have = end_ - begin_;
-    const size_t want = std::max(wanted_, have + kLeast); // all of the packet that has begun
-    if (size_ - begin_ < want || size_ < next_size_) move_to(size_ < want || size_ < next_size_ ? std::max({want, next_size_, have * 3 / 2}) : size_);
-    return {data_.get() + end_, size_ - end_};
-  }
-  /// @param filled Whether there was no room for more: then there will be more next time.
-  void received(size_t n, bool filled) noexcept {
-    end_ += n;
-    if (filled) next_size_ = std::min(next_size_ * 2, kMostAtOnce);
-  }
-
   enum class Got : uint8_t { Nothing, Packet, Garbage };
   /// The next payload, if all of it is here.
   Got next(std::string_view &payload) noexcept {
@@ -171,57 +157,23 @@ public:
     }
     return true;
   }
-  [[nodiscard]] std::string_view unread() const noexcept { return {data_.get() + begin_, end_ - begin_}; }
 
   /// A command goes out: the numbers of the packets begin anew.
   void begin_answer(uint8_t sequence) noexcept {
-    if (begin_ == end_ && size_ > kMostKept) *this = Inbox{};
+    shrink();
     sequence_ = sequence;
   }
   void set_sequence(uint8_t n) noexcept { sequence_ = n; }
   [[nodiscard]] bool was_out_of_turn() const noexcept { return out_of_turn_; }
   [[nodiscard]] uint8_t sequence() const noexcept { return sequence_; }
-  /// What has been read already stays where it is, whatever else comes.
-  void pin() noexcept { pinned_ = true; }
-  void unpin() noexcept {
-    pinned_ = false;
-    kept_.reset();
-  }
 
 private:
-  static constexpr size_t kLeast = 4096;
-  static constexpr size_t kFirst = size_t{16} * 1024;
-  static constexpr size_t kMostAtOnce = size_t{256} * 1024;
-  static constexpr size_t kMostKept = size_t{1024} * 1024;
 
   Got wait_for(size_t end) noexcept {
     wanted_ = end - begin_ + 1024; // and the beginning of the next
     return Got::Nothing;
   }
-  void move_to(size_t size) {
-    const size_t have = end_ - begin_;
-    if (size == size_ && !pinned_) {
-      std::memmove(data_.get(), data_.get() + begin_, have);
-    } else {
-      auto larger = std::make_unique_for_overwrite<char[]>(size); // NOLINT(modernize-avoid-c-arrays)
-      if (have != 0) std::memcpy(larger.get(), data_.get() + begin_, have);
-      if (std::exchange(pinned_, false)) kept_ = std::move(data_);
-      data_ = std::move(larger);
-      size_ = size;
-    }
-    begin_ = 0;
-    end_ = have;
-  }
-
-  std::unique_ptr<char[]> data_; // NOLINT(modernize-avoid-c-arrays)
-  std::unique_ptr<char[]> kept_; // NOLINT(modernize-avoid-c-arrays)
-  size_t size_ = 0;
-  size_t begin_ = 0;
-  size_t end_ = 0;
-  size_t wanted_ = 0;
-  size_t next_size_ = kFirst;
   uint8_t sequence_ = 0;
-  bool pinned_ = false;
   bool out_of_turn_ = false;
 };
 

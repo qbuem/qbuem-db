@@ -147,6 +147,13 @@ std::error_code error_of(const Result<T> &r) {
 }
 
 using Strings = std::vector<std::string>;
+// Functions, because GCC 13 has an internal error if a list of strings is in the same expression as a co_await.
+Strings strings(std::initializer_list<std::string_view> all) { return {all.begin(), all.end()}; }
+std::vector<std::optional<std::string>> maybe(std::initializer_list<const char *> all) {
+  std::vector<std::optional<std::string>> to;
+  for (const char *one : all) to.push_back(one != nullptr ? std::optional<std::string>(one) : std::nullopt);
+  return to;
+}
 
 TEST_F(Redis, Strings_) {
   with([](RedisClient &r) -> Task<void> {
@@ -171,16 +178,18 @@ TEST_F(Redis, Strings_) {
     EXPECT_EQ(must(co_await r.decrby("n", 1)), 40);
     EXPECT_EQ(must(co_await r.incrbyfloat("n", 0.5)), 40.5);
     EXPECT_EQ(must(co_await r.append("a", "bc")), 2);
-    EXPECT_TRUE(co_await r.mset(std::map<std::string, std::string>{{"x", "1"}, {"y", "2"}}));
-    EXPECT_EQ(must(co_await r.mget(Strings{"x", "none", "y"})), (std::vector<std::optional<std::string>>{"1", std::nullopt, "2"}));
-    EXPECT_EQ(must(co_await r.del(Strings{"x", "y", "none"})), 2);
+    EXPECT_TRUE(co_await r.mset({{"x", "1"}, {"y", "2"}}));
+    const std::map<std::string, std::string> two = {{"x", "1"}, {"y", "2"}};
+    EXPECT_TRUE(co_await r.mset(two));
+    EXPECT_EQ(must(co_await r.mget({"x", "none", "y"})), maybe({"1", nullptr, "2"}));
+    EXPECT_EQ(must(co_await r.del({"x", "y", "none"})), 2);
     EXPECT_EQ(must(co_await r.unlink("a")), 1);
     EXPECT_TRUE(must(co_await r.expire("n", 100)));
     EXPECT_TRUE(must(co_await r.persist("n")));
     EXPECT_EQ(must(co_await r.ttl("n")), -1);
     EXPECT_TRUE(co_await r.rename("n", "m"));
     EXPECT_EQ(must(co_await r.type("m")), "string");
-    EXPECT_EQ(must(co_await r.keys("m*")), Strings{"m"});
+    EXPECT_EQ(must(co_await r.keys("m*")), strings({"m"}));
     EXPECT_NE(must(co_await r.info()).find("redis_version"), std::string::npos);
   });
 }
@@ -189,23 +198,28 @@ TEST_F(Redis, Collections) {
   with([](RedisClient &r) -> Task<void> {
     EXPECT_TRUE(must(co_await r.hset("h", "a", "1")));
     EXPECT_FALSE(must(co_await r.hset("h", "a", "2")));
-    EXPECT_EQ(must(co_await r.hset("h", std::vector<std::pair<std::string, int>>{{"b", 3}, {"c", 4}})), 2);
+    const std::vector<std::pair<std::string, int>> two = {{"b", 3}, {"c", 4}};
+    const std::vector<std::pair<std::string, std::string>> three = {{"a", "2"}, {"b", "3"}, {"c", "4"}};
+    const std::map<std::string, int64_t> numbers = {{"a", 2}, {"b", 3}, {"c", 4}};
+    const std::vector<std::pair<std::string, double>> lowest = {{"b", -INFINITY}};
+    EXPECT_EQ(must(co_await r.hset("h", two)), 2);
+    EXPECT_EQ(must(co_await r.hset("h", {{"b", "3"}, {"c", "4"}})), 0);
     EXPECT_FALSE(must(co_await r.hsetnx("h", "a", "9")));
     EXPECT_EQ(must(co_await r.hget("h", "a")), "2");
     EXPECT_EQ(must(co_await r.hget("h", "z")), std::nullopt);
-    EXPECT_EQ(must(co_await r.hgetall("h")), (std::vector<std::pair<std::string, std::string>>{{"a", "2"}, {"b", "3"}, {"c", "4"}}));
-    EXPECT_EQ((must(co_await r.call<std::map<std::string, int64_t>>("HGETALL", "h"))), (std::map<std::string, int64_t>{{"a", 2}, {"b", 3}, {"c", 4}}));
-    EXPECT_EQ(must(co_await r.hmget("h", Strings{"c", "z"})), (std::vector<std::optional<std::string>>{"4", std::nullopt}));
+    EXPECT_EQ(must(co_await r.hgetall("h")), three);
+    EXPECT_EQ((must(co_await r.call<std::map<std::string, int64_t>>("HGETALL", "h"))), numbers);
+    EXPECT_EQ(must(co_await r.hmget("h", {"c", "z"})), maybe({"4", nullptr}));
     EXPECT_EQ(must(co_await r.hincrby("h", "a", 5)), 7);
     EXPECT_TRUE(must(co_await r.hexists("h", "a")));
     EXPECT_EQ(must(co_await r.hdel("h", "a")), 1);
     EXPECT_EQ(must(co_await r.hlen("h")), 2);
-    EXPECT_EQ(must(co_await r.hkeys("h")), (Strings{"b", "c"}));
-    EXPECT_EQ(must(co_await r.hvals("h")), (Strings{"3", "4"}));
+    EXPECT_EQ(must(co_await r.hkeys("h")), strings({"b", "c"}));
+    EXPECT_EQ(must(co_await r.hvals("h")), strings({"3", "4"}));
 
-    EXPECT_EQ(must(co_await r.rpush("l", Strings{"1", "2", "3"})), 3);
+    EXPECT_EQ(must(co_await r.rpush("l", {"1", "2", "3"})), 3);
     EXPECT_EQ(must(co_await r.lpush("l", "0")), 4);
-    EXPECT_EQ(must(co_await r.lrange("l", 0, -1)), (Strings{"0", "1", "2", "3"}));
+    EXPECT_EQ(must(co_await r.lrange("l", 0, -1)), strings({"0", "1", "2", "3"}));
     EXPECT_EQ(must(co_await r.call<std::vector<int64_t>>("LRANGE", "l", 0, -1)), (std::vector<int64_t>{0, 1, 2, 3}));
     EXPECT_EQ(must(co_await r.lindex("l", 1)), "1");
     EXPECT_EQ(must(co_await r.lpop("l")), "0");
@@ -215,10 +229,10 @@ TEST_F(Redis, Collections) {
     EXPECT_EQ(must(co_await r.lpop("none")), std::nullopt);
     EXPECT_EQ(must(co_await r.lrange("none", 0, -1)), Strings{});
 
-    EXPECT_EQ(must(co_await r.sadd("s", Strings{"a", "b", "a"})), 2);
+    EXPECT_EQ(must(co_await r.sadd("s", {"a", "b", "a"})), 2);
     EXPECT_TRUE(must(co_await r.sismember("s", "a")));
     EXPECT_EQ(must(co_await r.srem("s", "a")), 1);
-    EXPECT_EQ(must(co_await r.smembers("s")), Strings{"b"});
+    EXPECT_EQ(must(co_await r.smembers("s")), strings({"b"}));
     EXPECT_EQ(must(co_await r.scard("s")), 1);
 
     // The number that comes back is the one that was sent, to the last bit.
@@ -228,16 +242,16 @@ TEST_F(Redis, Collections) {
     }
     EXPECT_EQ(must(co_await r.zadd("z", 1, "a")), 1);
     EXPECT_EQ(must(co_await r.zadd("z", -INFINITY, "b")), 1);
-    EXPECT_EQ(must(co_await r.zrange("z", 0, -1)), (Strings{"b", "m", "a"}));
-    EXPECT_EQ(must(co_await r.zrange_with_scores("z", 0, 0)), (std::vector<std::pair<std::string, double>>{{"b", -INFINITY}}));
-    EXPECT_EQ(must(co_await r.zrangebyscore("z", "(0", "+inf")), (Strings{"m", "a"}));
+    EXPECT_EQ(must(co_await r.zrange("z", 0, -1)), strings({"b", "m", "a"}));
+    EXPECT_EQ(must(co_await r.zrange_with_scores("z", 0, 0)), lowest);
+    EXPECT_EQ(must(co_await r.zrangebyscore("z", "(0", "+inf")), strings({"m", "a"}));
     EXPECT_EQ(must(co_await r.zincrby("z", 1.5, "a")), 2.5);
     EXPECT_EQ(must(co_await r.zrank("z", "a")), 2);
     EXPECT_EQ(must(co_await r.zrank("z", "none")), std::nullopt);
     EXPECT_EQ(must(co_await r.zrem("z", "a")), 1);
     EXPECT_EQ(must(co_await r.zcard("z")), 2);
 
-    EXPECT_EQ(must(co_await r.eval<std::string>("return KEYS[1]..ARGV[1]..#ARGV", Strings{"k"}, Strings{"x", "y"})), "kx2");
+    EXPECT_EQ(must(co_await r.eval<std::string>("return KEYS[1]..ARGV[1]..#ARGV", {"k"}, {"x", "y"})), "kx2");
     EXPECT_EQ(must(co_await r.command({"ECHO", "hi"})).as_string(), "hi");
     std::set<std::string> found;
     std::string cursor = "0";
@@ -391,7 +405,7 @@ TEST_F(Redis, WhatIsWatched) {
     EXPECT_TRUE(co_await r.set("w", "1"));
     EXPECT_TRUE(co_await mine->watch("w"));
     EXPECT_EQ(must(co_await mine->transaction(RedisCommands().add("INCR", "w"))).size(), 1U);
-    EXPECT_TRUE(co_await mine->watch(Strings{"w", "v"}));
+    EXPECT_TRUE(co_await mine->watch({"w", "v"}));
     EXPECT_TRUE(co_await r.set("w", "9"));
     const auto lost = co_await mine->transaction(RedisCommands().add("INCR", "w"));
     EXPECT_EQ(error_of(lost), DbError::SerializationFailure);
@@ -719,7 +733,7 @@ TEST(RedisFake, WhatWasSentIsNeverSentAgain) {
 
 TEST(RedisFake, NoAnswerInTime) {
   Fake f([](int fd, int n) {
-    EXPECT_EQ(Fake::command(fd), Strings{"PING"});
+    EXPECT_EQ(Fake::command(fd), strings({"PING"}));
     if (n == 0) { // not even hello
       (void)Fake::command(fd);
       return;

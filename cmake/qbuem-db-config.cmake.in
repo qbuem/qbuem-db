@@ -8,12 +8,11 @@
 include(CMakeFindDependencyMacro)
 find_dependency(qbuem-stack 3)
 # A static library needs what it is made of from whoever links it.
-if(NOT @BUILD_SHARED_LIBS@)
-    if(@QBUEM_DB_POSTGRESQL@)
-        find_dependency(PostgreSQL 14)
-    endif()
-    if(@QBUEM_DB_SQLITE@)
-        find_dependency(SQLite3 3.37)
+if("@_package_needs_sqlite@")
+    find_dependency(SQLite3 3.37)
+    if(NOT TARGET SQLite3::SQLite3) # its name since CMake 4.3
+        add_library(SQLite3::SQLite3 INTERFACE IMPORTED)
+        target_link_libraries(SQLite3::SQLite3 INTERFACE SQLite::SQLite3)
     endif()
 endif()
 

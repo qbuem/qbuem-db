@@ -36,6 +36,7 @@ Result<RedisConfig> RedisConfig::from(std::string_view dsn) {
     why = std::move(text);
     return std::unexpected(db_error(DbError::InvalidArgument));
   };
+  if (!d->others.empty()) return fail("only one host is possible");
   RedisConfig c;
   std::string database;
   if (d->scheme == "unix" || d->scheme == "redis+unix") {
@@ -663,14 +664,23 @@ Call<RedisValue> RedisClient::command(const std::vector<std::string> &args) {
   if (!args.empty()) return call<RedisValue>(args.front(), std::span(args).subspan(1));
   return call<RedisValue>("QUIT"); // which is refused, like this
 }
+Call<RedisValue> RedisClient::command(std::initializer_list<std::string_view> args) {
+  if (args.size() != 0) return call<RedisValue>(*args.begin(), std::span(args.begin(), args.size()).subspan(1));
+  return call<RedisValue>("QUIT");
+}
 
 Call<bool> RedisClient::set(std::string_view key, std::string_view value, const SetOptions &options) {
-  std::vector<std::string> more;
-  if (options.ttl.count() > 0) more = {"PX", std::to_string(options.ttl.count())};
-  if (options.keep_ttl) more.emplace_back("KEEPTTL");
-  if (options.only_if_new) more.emplace_back("NX");
-  if (options.only_if_there) more.emplace_back("XX");
-  return call<bool>("SET", key, value, more);
+  std::array<std::string_view, 5> more;
+  size_t n = 0;
+  std::array<char, 24> ttl{};
+  if (options.ttl.count() > 0) {
+    more[n++] = "PX";
+    more[n++] = {ttl.data(), std::to_chars(ttl.data(), ttl.data() + ttl.size(), options.ttl.count()).ptr};
+  }
+  if (options.keep_ttl) more[n++] = "KEEPTTL";
+  if (options.only_if_new) more[n++] = "NX";
+  if (options.only_if_there) more[n++] = "XX";
+  return call<bool>("SET", key, value, std::span(more).first(n));
 }
 
 void RedisClient::watch_or_multi() { connection_->open_session(); }

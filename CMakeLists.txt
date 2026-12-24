@@ -28,8 +28,8 @@ include(FetchContent)
 include(GNUInstallDirs)
 
 # ── Options ──────────────────────────────────────────────────────────────────
-# A driver that is ON needs its library on the system. Nothing is downloaded and built for it.
-option(QBUEM_DB_POSTGRESQL  "PostgreSQL, needs libpq 14 or later" ON)
+# Only the one for SQLite needs a library, the others speak the protocols themselves. TLS needs OpenSSL.
+option(QBUEM_DB_POSTGRESQL  "PostgreSQL" ON)
 option(QBUEM_DB_MYSQL       "MySQL and MariaDB" ON)
 option(QBUEM_DB_REDIS       "Redis" ON)
 option(QBUEM_DB_SQLITE      "SQLite, needs its library 3.37 or later" ON)
@@ -75,7 +75,8 @@ function(qbuem_db_module name)
         set(scope PUBLIC)
         add_library(${target} ${ARG_SOURCES})
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${QBUEM_DB_WERROR}>:-Werror>)
-        set_target_properties(${target} PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+        set_target_properties(${target} PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
+            INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path,$ORIGIN>") # the libraries it needs are beside it
         target_link_libraries(${target} PRIVATE ${ARG_PRIVATE_DEPS})
     else()
         set(scope INTERFACE)
@@ -101,8 +102,8 @@ qbuem_db_module(orm)
 qbuem_db_module(migration)
 
 if(QBUEM_DB_POSTGRESQL)
-    find_package(PostgreSQL 14 REQUIRED COMPONENTS)
-    qbuem_db_module(postgresql_driver SOURCES src/postgresql_driver.cpp PRIVATE_DEPS PostgreSQL::PostgreSQL)
+    qbuem_db_module(postgresql_driver SOURCES src/postgresql_driver.cpp)
+    qbuem_db_use_tls(postgresql_driver)
 endif()
 
 if(QBUEM_DB_MYSQL)
@@ -112,11 +113,11 @@ endif()
 
 if(QBUEM_DB_SQLITE)
     find_package(SQLite3 3.37 REQUIRED)
-    if(TARGET SQLite3::SQLite3) # its name since CMake 4.3
-        qbuem_db_module(sqlite3_driver SOURCES src/sqlite3_driver.cpp PRIVATE_DEPS SQLite3::SQLite3)
-    else()
-        qbuem_db_module(sqlite3_driver SOURCES src/sqlite3_driver.cpp PRIVATE_DEPS SQLite::SQLite3)
+    if(NOT TARGET SQLite3::SQLite3) # its name since CMake 4.3
+        add_library(SQLite3::SQLite3 INTERFACE IMPORTED GLOBAL)
+        target_link_libraries(SQLite3::SQLite3 INTERFACE SQLite::SQLite3)
     endif()
+    qbuem_db_module(sqlite3_driver SOURCES src/sqlite3_driver.cpp PRIVATE_DEPS SQLite3::SQLite3)
 endif()
 
 if(QBUEM_DB_REDIS)
@@ -127,6 +128,10 @@ endif()
 # ── Installation ─────────────────────────────────────────────────────────────
 if(QBUEM_DB_INSTALL)
     set(_package ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-db)
+    set(_package_needs_sqlite OFF)
+    if(QBUEM_DB_SQLITE AND NOT BUILD_SHARED_LIBS)
+        set(_package_needs_sqlite ON)
+    endif()
     install(TARGETS ${QBUEM_DB_MODULES} EXPORT qbuem-db-targets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}

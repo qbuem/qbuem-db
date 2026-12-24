@@ -1,11 +1,11 @@
 #include <qbuem/db/mysql_driver.hpp>
 
 #include "detail/dsn.hpp"
+#include "detail/link.hpp"
 #include "detail/mysql_wire.hpp"
 #include "detail/placeholders.hpp"
 #include "detail/sha1.hpp"
 #include "detail/statement_cache.hpp"
-#include "detail/until.hpp"
 
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/transport.hpp>
@@ -34,21 +34,18 @@
 namespace qbuem::db {
 namespace {
 
-using detail::Need;
+using detail::kMostKept;
+using detail::more;
+using detail::must_send;
+using detail::Running;
+using detail::send_secure;
 using detail::Until;
 using mysql::Columns;
 using mysql::Got;
 
 constexpr size_t kStatements = 128;
-constexpr size_t kMostKept = size_t{256} * 1024; ///< Of the memory for a command.
 constexpr size_t kMostUnread = size_t{1024} * 1024; ///< Of rows, for whom the next command waits.
-constexpr size_t kMostInATurn = size_t{1024} * 1024; ///< To read, before the others of the thread are asked.
 constexpr uint32_t kGraceMs = 1000;              ///< For the server, to report the time-out itself.
-constexpr int kSendFlags = MSG_DONTWAIT
-#ifdef MSG_NOSIGNAL
-                           | MSG_NOSIGNAL
-#endif
-    ;
 
 DbError error_of(uint16_t code, DbError otherwise) noexcept {
   switch (code) {
@@ -98,36 +95,21 @@ using PreparedPtr = std::shared_ptr<Prepared>;
 class Rows;
 
 /// One connection with the server, and what is under way on it.
-struct Session {
+struct Session : detail::Link {
   Session(TcpStream t, uint32_t timeout_ms, size_t statement_cache)
-      : tcp(std::move(t)), fd(tcp.fd()), timeout(timeout_ms == 0 ? 0 : timeout_ms + kGraceMs), statements(statement_cache) {}
+      : Link(std::move(t), timeout_ms == 0 ? 0 : timeout_ms + kGraceMs), statements(statement_cache) {}
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
   ~Session() {
     owes_begin = false;
     if (!is_lost && !is_running && answer.is_over()) command('\x01'); // or the server counts it as an accident
-    writing.reset();
-    leave_thread();
   }
 
-  TcpStream tcp; ///< Or a Unix socket: the same calls do for it.
-  int fd;        ///< Of `tcp`, or of `secure` that has taken it over.
-  std::unique_ptr<ITransport> secure; ///< TLS
-  std::optional<Step<Result<size_t>>> writing; ///< A write with TLS that has to wait.
-  uint32_t timeout;
-  uint64_t read_ticket = 0;
-  uint64_t write_ticket = 0;
-  std::string out;
-  size_t sent = 0;
   size_t at = 0; ///< Where the command begins in `out`, after others that have no answer.
   bool is_beginning = false; ///< The answer that comes first is the one to START TRANSACTION.
   bool is_prepare = false;   ///< And then the one to a prepare.
   uint8_t parts = 1; ///< Packets that the command consists of. The answer goes on counting.
   mysql::Answer answer;
-  std::error_code broken;  ///< Of the socket.
-  bool is_empty = false;   ///< The socket was, after the last read, and the reactor has watched it since.
-  bool is_running = false; ///< A coroutine waits for an answer.
-  bool is_lost = false;
   bool is_maria = false;
   // A transaction that `begin()` has made and nobody has ended.
   bool in_ours = false;
@@ -142,14 +124,7 @@ struct Session {
   detail::StatementCache<Prepared> statements;
   std::shared_ptr<const Columns> columns; ///< Of the last query that was sent as text.
   std::vector<uint32_t> closing; ///< Statements that the server can forget.
-  std::string error;
 
-  void leave_thread() noexcept {
-    if (Reactor *r = Reactor::current(); r != nullptr && (read_ticket != 0 || write_ticket != 0)) r->forget(fd);
-    read_ticket = write_ticket = 0;
-    is_empty = false;
-    if (secure != nullptr) secure->leave_reactor();
-  }
   [[nodiscard]] bool in_transaction() const noexcept { return in_ours || (answer.status & mysql::kInTransaction) != 0; }
   /// There is an answer nobody waits for. It has to be read before anything else.
   [[nodiscard]] bool is_unanswered() const noexcept { return !is_running && !answer.is_over(); }
@@ -160,20 +135,6 @@ struct Session {
     return owes_rollback || in_transaction() ? ConnectionState::Transaction : ConnectionState::Idle;
   }
 
-  /// Give up. Whoever holds the other end notices, and nothing that arrives late is mixed up.
-  void lose(std::string_view why) {
-    if (!why.empty()) error = why;
-    is_lost = true;
-    if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
-  }
-  std::error_code lost(std::error_code e = {}) {
-    if (e == std::errc::timed_out) {
-      lose("no answer in time");
-      return DbError::StatementTimeout;
-    }
-    if (!is_lost) lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
-    return DbError::ConnectionLost;
-  }
   /// After Got::Error or Got::Garbage.
   std::error_code fail(DbError otherwise) {
     if (answer.code == 0) {
@@ -235,132 +196,8 @@ struct Session {
     end(what == '\x16');
   }
 
-  /// Send what the socket takes. False if it is full. With TLS see `send_secure()`.
-  bool flush() {
-    while (sent < out.size() && !writing) {
-      if (secure != nullptr) {
-        auto w = secure->write(std::as_bytes(std::span(out).subspan(sent)));
-        if (!w.await_ready()) {
-          writing.emplace(std::move(w));
-          return true;
-        }
-        took(w.await_resume());
-        continue;
-      }
-      const ssize_t n = ::send(fd, out.data() + sent, out.size() - sent, kSendFlags);
-      if (n >= 0) took(static_cast<size_t>(n));
-      else if (qbuem::detail::would_block(errno)) return false;
-      else if (errno != EINTR) took(std::unexpected(std::error_code(errno, std::system_category())));
-    }
-    return true;
-  }
-  void took(const Result<size_t> &n) noexcept {
-    if (n) {
-      sent += *n;
-      return;
-    }
-    broken = n.error(); // the server may have said why before
-    is_empty = false;
-    sent = out.size();
-  }
 };
 using SessionPtr = std::shared_ptr<Session>;
-
-/// Send the rest of the command, and read until there is a packet.
-class Exchange {
-public:
-  static constexpr bool kKnowsNothing = false;
-  /// @param beyond So many bytes are here already, and are not enough.
-  explicit Exchange(Session &s, size_t beyond = 0) noexcept : s_(&s), beyond_(beyond) {}
-  [[nodiscard]] int fd() const noexcept { return s_->fd; }
-  uint64_t &ticket(EventType t) noexcept { return t == EventType::Read ? s_->read_ticket : s_->write_ticket; }
-
-  Need operator()(bool event) {
-    const Need more = s_->flush() ? Need::Read : Need::Both;
-    size_t taken = 0;
-    while (!s_->answer.in.has_next() || s_->answer.in.unread().size() <= beyond_) {
-      if (taken >= kMostInATurn) return Need::Turn;
-      if (!event && s_->is_empty && is_watched()) return more;
-      event = false;
-      const auto room = s_->answer.in.room();
-      const bool watched = is_watched();
-      const ssize_t n = s_->secure != nullptr ? read_secure(room) : ::recv(s_->fd, room.data(), room.size(), MSG_DONTWAIT);
-      if (n > 0) {
-        taken += static_cast<size_t>(n);
-        s_->answer.in.received(static_cast<size_t>(n), static_cast<size_t>(n) == room.size());
-        s_->is_empty = watched && s_->secure == nullptr && static_cast<size_t>(n) < room.size();
-      } else if (n < 0 && errno == EINTR) {
-        continue;
-      } else if (n < 0 && qbuem::detail::would_block(errno) && !s_->broken) {
-        return more;
-      } else {
-        if (!s_->broken) s_->broken = n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code(errno, std::system_category());
-        return Need::Nothing;
-      }
-    }
-    return Need::Nothing;
-  }
-
-private:
-  [[nodiscard]] bool is_watched() const noexcept {
-    Reactor *r = Reactor::current();
-    return r != nullptr && s_->read_ticket != 0 && r->is_watching(s_->fd, EventType::Read, s_->read_ticket);
-  }
-  /// In the way of recv().
-  ssize_t read_secure(std::span<char> room) {
-    qbuem::detail::t_immediate_io = 0; // it would say "not now" after many: we count ourselves
-    auto now = s_->secure->read(std::as_writable_bytes(room));
-    if (!now.await_ready()) { // OpenSSL has seen EAGAIN. The task has not begun.
-      errno = EAGAIN;
-      return -1;
-    }
-    const auto n = now.await_resume();
-    if (n) return static_cast<ssize_t>(*n);
-    s_->broken = n.error();
-    errno = EPROTO;
-    return -1;
-  }
-  Session *s_;
-  size_t beyond_;
-};
-
-/// Held while a coroutine uses the session.
-class Running {
-public:
-  explicit Running(Session &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)) {}
-  Running(const Running &) = delete;
-  Running &operator=(const Running &) = delete;
-  ~Running() { s_.is_running = was_; }
-
-private:
-  Session &s_;
-  bool was_;
-};
-
-/// Wait until TLS has sent the command. Nothing can be read before that.
-Task<std::error_code> send_secure(Session &s) {
-  struct Guard { // destroyed half-way: a part of a record may be missing
-    ~Guard() {
-      if (session != nullptr) session->lose("given up while sending");
-    }
-    Session *session;
-  } guard{&s};
-  while (s.writing) {
-    Result<size_t> n;
-    if (s.timeout == 0) n = co_await *s.writing;
-    else n = co_await with_timeout(std::move(*s.writing), std::chrono::milliseconds(s.timeout));
-    s.writing.reset();
-    if (!n) co_return n.error();
-    s.took(n);
-    (void)s.flush();
-  }
-  guard.session = nullptr;
-  co_return std::error_code{};
-}
-[[nodiscard]] bool must_send(const Session &s) noexcept { return s.writing.has_value(); }
-
-/// Until something has come. An error means that the time is up; `take()` tells about others.
-auto more(Session &s, size_t beyond = 0) { return Until(Exchange(s, beyond), detail::in_ms(s.timeout)); }
 
 /// `Answer::next()`, and `Garbage` also if the connection has ended.
 Got take(Session &s) {
@@ -730,7 +567,7 @@ Task<Result<Outcome>> receive(SessionPtr s, PreparedPtr p, Want want) {
       if (const auto e = co_await more(*s)) co_return std::unexpected(s->lost(e));
       break;
     case Got::Columns: {
-      auto &known = p != nullptr ? p->columns : s->columns;
+      auto &known = p != nullptr ? p->columns : s->columns; // NOLINT(clang-analyzer-core.NullDereference): s is always there
       if (known == nullptr || known->definitions != s->answer.definitions) known = mysql::columns_of(s->answer.definitions);
       columns = known;
       if (columns == nullptr) {
@@ -1054,6 +891,7 @@ struct Settings {
     };
     const auto d = detail::Dsn::of(dsn, why);
     if (!d) return std::unexpected(make_error_code(DbError::InvalidArgument));
+    if (!d->others.empty()) return fail("only one host is possible");
     Settings s;
     if (!d->host.empty()) s.host = d->host;
     if (d->port != 0) s.port = d->port;
@@ -1131,7 +969,7 @@ Task<Result<std::string_view>> hear(Session &s) {
     case mysql::Inbox::Got::Nothing: break;
     }
     if (s.broken) co_return refused("the server has closed the connection: " + s.broken.message());
-    if (const auto e = co_await Until(Exchange(s), detail::kNever)) co_return refused(e.message());
+    if (const auto e = co_await Until(detail::Exchange(s), detail::kNever)) co_return refused(e.message());
   }
 }
 /// Say something in return.

@@ -1,7 +1,11 @@
+#include "../src/detail/md5.hpp"
+#include "../src/detail/pg_wire.hpp"
+
 #include <qbuem/db/connection_pool.hpp>
 #include <qbuem/db/postgresql_driver.hpp>
 #include <qbuem/db/transaction.hpp>
 
+#include "liar.hpp"
 #include "on_reactor.hpp"
 
 #include <cmath>
@@ -56,8 +60,13 @@ TEST_F(PostgreSql, EveryTypeIsWhatItIs) {
         {"SELECT '\\x00ff10'::bytea, ''::bytea, null::bytea", "x00ff10,x,NULL"},
         {"SELECT '', 'h\xc3\xa9', 'x'::char(3)", "'','h\xc3\xa9','x  '"},
         {"SELECT", ""},
+        {"SELECT 0.1::float4, 0.1::float8, 1e-300::float8, 123456789.123::float4", "f0.100000,f0.100000,f0.000000,f123456790.000000"},
+        {"SELECT 4294967295::oid, (-32768)::int2, (-2147483648)::int4", "i4294967295,i-32768,i-2147483648"},
+        {"SELECT true, g, 'x' || g, null::int, '\\xff'::bytea FROM generate_series(1,2) g", "true,i1,'x1',NULL,xff;true,i2,'x2',NULL,xff"},
     };
-    for (const auto &[sql, expected] : cases) EXPECT_EQ(co_await all(c, sql), expected) << sql;
+    // As text the first two times, then prepared and partly binary: nobody must see a difference.
+    for (int round = 0; round < 4; ++round)
+      for (const auto &[sql, expected] : cases) EXPECT_EQ(co_await all(c, sql), expected) << sql << ", time " << round;
   });
 }
 
@@ -506,7 +515,6 @@ TEST_F(PostgreSql, ConnectionsThatCannotBe) {
   });
 }
 
-// A connection that is idle goes from thread to thread.
 TEST_F(PostgreSql, Tls) {
   const char *ca = std::getenv("QBUEM_TEST_CA");
   ASSERT_NE(ca, nullptr);
@@ -536,6 +544,7 @@ TEST_F(PostgreSql, Tls) {
   });
 }
 
+// A connection that is idle goes from thread to thread.
 TEST_F(PostgreSql, ManyThreads) {
   Loop many(4);
   std::unique_ptr<IConnectionPool> pool;
@@ -565,6 +574,191 @@ TEST_F(PostgreSql, ManyThreads) {
   EXPECT_EQ(left, 0);
   EXPECT_LE(pool->active_count() + pool->idle_count(), 6U);
   many.run([&]() -> Task<void> { co_await pool->drain(); });
+}
+
+TEST_F(PostgreSql, OldBytes) {
+  with([](IConnection &c) -> Task<void> {
+    EXPECT_EQ(co_await all(c, "SET bytea_output = escape"), "");
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(co_await all(c, "SELECT '\\x00ff5c5c41275c'::bytea, 'abc'::bytea, ''::bytea"), "x00ff5c5c41275c,x616263,x");
+  });
+}
+
+TEST_F(PostgreSql, WaysToLogIn) {
+  loop.run([&]() -> Task<void> {
+    const PoolConfig one{.min_size = 1, .max_size = 2, .connect_timeout_ms = 20'000};
+    auto admin = co_await driver->pool(dsn, one);
+    EXPECT_TRUE(admin) << last_connect_error();
+    if (!admin) co_return;
+    auto a = co_await (*admin)->acquire();
+    const auto as = [&](std::string who, std::string options = {}) -> Task<std::string> {
+      std::string d = dsn;
+      d.replace(d.find("postgres:test@"), 14, who + "@");
+      auto pool = co_await driver->pool(d + options, one);
+      if (!pool) co_return pool.error().message() + ": " + std::string(last_connect_error());
+      auto c = co_await (*pool)->acquire();
+      auto more = co_await (*pool)->acquire(); // the second time the salted password is known
+      EXPECT_TRUE(more);
+      co_return co_await all(**c, "SELECT current_user, current_setting('application_name')");
+    };
+    for (const char *sql : {"DROP ROLE IF EXISTS qdb_a", "DROP ROLE IF EXISTS qdb_b", "CREATE ROLE qdb_a LOGIN PASSWORD '비밀 ,=번호'", "SET scram_iterations = 20000",
+                            "CREATE ROLE qdb_b LOGIN PASSWORD 'b'"})
+      EXPECT_EQ(co_await all(**a, sql), "") << (*a)->error_message();
+    EXPECT_EQ(co_await as("qdb_a:비밀 ,=번호"), "'qdb_a','qbuem-db'");
+    EXPECT_EQ(co_await as("qdb_a:%EB%B9%84%EB%B0%80%20%2C%3D%EB%B2%88%ED%98%B8", "?application_name=me"), "'qdb_a','me'");
+    EXPECT_EQ(co_await as("qdb_b:b", "?options=-c%20work_mem%3D1MB"), "'qdb_b','qbuem-db'");
+    EXPECT_TRUE((co_await as("qdb_b:c")).contains("password authentication failed"));
+    EXPECT_TRUE((co_await as("qdb_none:c")).contains("password authentication failed"));
+    EXPECT_EQ(co_await as("", "?user=qdb_b&password=b"), "'qdb_b','qbuem-db'");
+    EXPECT_EQ(co_await as("qdb_b:b", "?target_session_attrs=read-write"), "'qdb_b','qbuem-db'");
+    EXPECT_TRUE((co_await as("qdb_b:b", "?target_session_attrs=standby")).contains("target_session_attrs"));
+    EXPECT_TRUE((co_await as("qdb_b:b", "?dbname=nowhere")).contains("does not exist"));
+    for (const char *sql : {"DROP ROLE qdb_a", "DROP ROLE qdb_b"}) EXPECT_EQ(co_await all(**a, sql), "");
+  });
+}
+
+// ── Without a server ─────────────────────────────────────────────────────────────────────────────
+
+TEST(Md5, Vectors) {
+  EXPECT_EQ(db::detail::md5(""), "d41d8cd98f00b204e9800998ecf8427e");
+  EXPECT_EQ(db::detail::md5("abc"), "900150983cd24fb0d6963f7d28e17f72");
+  EXPECT_EQ(db::detail::md5(std::string(55, 'a')), "ef1772b6dff9a122358552954ad0df65");
+  EXPECT_EQ(db::detail::md5(std::string(56, 'a')), "3b0c8ac703f828b04c6c197006d17218");
+  EXPECT_EQ(db::detail::md5(std::string(64, 'a')), "014842d480b571495a4a0363793f7367");
+  EXPECT_EQ(db::detail::md5(std::string(1000, 'a')), "cabe45dcc9ae5b66ba86600cca6b8ba8");
+}
+
+std::string message(char type, std::string_view payload) {
+  std::string s;
+  pg::Message(s, type).raw(payload);
+  return s;
+}
+
+TEST(PgWire, WhatComesAfterTheEnd) {
+  using namespace std::string_literals;
+  const std::string row = message('D', "\0\1\0\0\0\1x"s);
+  const std::string end = message('C', "SELECT 1\0"s) + message('Z', "T");
+  const std::string wire = row + end + message('A', "\0\0\0\1c\0p\0"s) + "N\0\0"s; // and a part of a notice
+  pg::Answer a;
+  a.expect(false);
+  EXPECT_FALSE(a.has_all());
+  const auto room = a.in.room();
+  std::memcpy(room.data(), wire.data(), wire.size());
+  a.in.received(wire.size(), false);
+  EXPECT_EQ(a.next(), pg::Got::Row);
+  a.back();
+  EXPECT_TRUE(a.has_all());
+  auto own = a.split();
+  ASSERT_TRUE(own);
+  EXPECT_EQ(a.status, 'T');
+  EXPECT_TRUE(a.is_over());
+  EXPECT_EQ(own->next(), pg::Got::Row);
+  EXPECT_EQ(own->next(), pg::Got::Done);
+  EXPECT_EQ(own->tag, "SELECT 1");
+  EXPECT_EQ(own->next(), pg::Got::Ready);
+  EXPECT_TRUE(own->in.unread().empty());
+  EXPECT_EQ(a.in.unread(), message('A', "\0\0\0\1c\0p\0"s) + "N\0\0"s);
+  // The next answer goes on where that was cut.
+  a.expect(true);
+  const std::string rest = "\0\5\0"s + message('1', "") + message('2', "") + message('C', "BEGIN\0"s) + row + end;
+  const auto more = a.in.room();
+  std::memcpy(more.data(), rest.data(), rest.size());
+  a.in.received(rest.size(), false);
+  EXPECT_EQ(a.next(), pg::Got::Row);
+  EXPECT_EQ(a.payload.back(), 'x');
+}
+
+TEST(PgLiar, NothingWorseThanAnError) {
+  using namespace std::string_literals;
+  const std::string ok = message('R', "\0\0\0\0"s);
+  const std::string in = ok + message('S', "server_version\0liar\0"s) + message('K', "12345678") + message('Z', "I");
+  const std::string columns = message('T', "\0\1a\0\0\0\0\0\0\0\0\0\0\x17\0\4\xff\xff\xff\xff\0\0"s);
+  const std::string end = message('C', "SELECT 1\0"s) + message('Z', "I");
+  const std::string bound = message('1', "") + message('2', "");
+  const std::string sasl = message('R', "\0\0\0\x0aSCRAM-SHA-256\0\0"s);
+  const auto error = [](const char *severity, const char *code, const char *text) {
+    return message('E', "S"s + severity + "\0V"s + severity + "\0C"s + code + "\0M"s + text + "\0\0"s);
+  };
+  struct Case {
+    std::vector<std::string> answers;
+    std::error_code expected;
+    const char *why;
+    ConnectionState state = ConnectionState::Closed;
+    const char *options = "";
+  };
+  const Case cases[] = {
+      {{"HTTP/1.1 400 Bad Request\r\n\r\n"}, DbError::ConnectionFailed, "another protocol"},
+      {{"\x0a" "8.0\0\1\0\0"s}, DbError::ConnectionFailed, "MySQL"},
+      {{error("FATAL", "53300", "sorry, too many clients already")}, DbError::ConnectionFailed, "full"},
+      {{error("FATAL", "28P01", "password authentication failed")}, DbError::AuthenticationFailed, "a wrong password"},
+      {{message('E', "Sno end")}, DbError::ConnectionFailed, "half an error"},
+      {{message('R', "\0\0\0\7"s)}, DbError::AuthenticationFailed, "Kerberos"},
+      {{message('R', "\0\0\0\5abc"s)}, DbError::ConnectionFailed, "half a salt"},
+      {{message('R', ""s)}, DbError::ConnectionFailed, "an empty request"},
+      {{message('R', "\0\0\0\x0aSCRAM-SHA-1\0\0"s)}, DbError::AuthenticationFailed, "nothing we know"},
+      {{message('R', "\0\0\0\x0br=x,s=c2FsdA==,i=1"s)}, DbError::AuthenticationFailed, "a challenge before the beginning"},
+      {{sasl, message('R', "\0\0\0\x0br=x,s=c2FsdA==,i=1"s)}, DbError::AuthenticationFailed, "somebody else's nonce"},
+      {{sasl, message('R', "\0\0\0\x0b"s)}, DbError::AuthenticationFailed, "no challenge"},
+      {{sasl, message('R', "\0\0\0\x0cv=AAAA"s)}, DbError::AuthenticationFailed, "a proof before the challenge"},
+      {{sasl, in}, DbError::AuthenticationFailed, "lets us in and has proven nothing"},
+      {{message('Z', "I")}, DbError::ConnectionFailed, "ready without a word"},
+      {{in}, DbError::ConnectionFailed, "wants what the server has not", ConnectionState::Closed, "?target_session_attrs=standby"},
+      {{"N"}, DbError::ConnectionFailed, "no TLS", ConnectionState::Closed, "?sslmode=require"},
+      {{"S\x15\3\3\0\2\2\x28"s}, DbError::ConnectionFailed, "TLS that fails", ConnectionState::Closed, "?sslmode=require"},
+      {{"X"}, DbError::ConnectionFailed, "neither", ConnectionState::Closed, "?sslmode=require"},
+      // From here on the connection works, and the query does not.
+      {{in, message('?', "")}, DbError::ConnectionLost, "an unknown message"},
+      {{in, "D\xff\xff\xff\xff"}, DbError::ConnectionLost, "a length that cannot be"},
+      {{in, "D\0\0\0\3"s}, DbError::ConnectionLost, "a length that is too short"},
+      {{in, "D\x3f\0\0\0abc"s}, DbError::ConnectionLost, "a gigabyte that never comes"},
+      {{in, bound + message('D', "\0\0"s) + end}, DbError::ConnectionLost, "a row without columns"},
+      {{in, bound + message('T', "\0\2a\0"s) + end}, DbError::ConnectionLost, "half a column"},
+      {{in, bound + columns + message('D', "\0\2\0\0\0\1x\0\0\0\1y"s) + end}, DbError::ConnectionLost, "a row that is too long"},
+      {{in, bound + columns + message('D', "\0\1\0\0\0\7x"s) + end}, DbError::ConnectionLost, "a row that is too short"},
+      {{in, bound + columns + message('D', "\0\1\0\0\0\1x"s)}, DbError::ConnectionLost, "no end"},
+      {{in, bound + columns + end.substr(0, 9)}, DbError::ConnectionLost, "no end of the tag"},
+      {{in, bound + message('C', "")}, DbError::ConnectionLost, "no tag"},
+      {{in, message('Z', "")}, DbError::ConnectionLost, "no status"},
+      {{in, bound + message('G', "\0\0\0"s)}, DbError::QueryFailed, "COPY"},
+      {{in, error("FATAL", "57P01", "terminating connection due to administrator command")}, DbError::ConnectionLost, "shut down"},
+      {{in, error("ERROR", "XX000", "x") + message('Z', "I")}, DbError::QueryFailed, "an error", ConnectionState::Idle},
+      {{in, bound + message('n', "") + message('C', "SELECT 18446744073709551616\0"s) + message('Z', "I")}, {}, "a count that is none", ConnectionState::Idle},
+  };
+  Loop loop;
+  const auto driver = make_postgresql_driver();
+  for (const Case &c : cases) {
+    Liar liar(c.answers, true);
+    loop.run([&]() -> Task<void> {
+      const PoolConfig one{.min_size = 1, .max_size = 1, .connect_timeout_ms = 3000, .query_timeout_ms = 0};
+      auto pool = co_await driver->pool("postgresql://u:p@127.0.0.1:" + std::to_string(liar.port) + "/d" + c.options, one);
+      std::error_code e = pool ? std::error_code{} : pool.error();
+      if (pool) {
+        auto conn = co_await (*pool)->acquire();
+        auto r = co_await (*conn)->query("SELECT 1");
+        e = r ? std::error_code{} : r.error();
+        if (r) {
+          while (co_await (*r)->next()) {}
+          e = (*r)->error();
+        }
+        EXPECT_EQ((*conn)->state(), c.state) << c.why;
+      }
+      EXPECT_EQ(e, c.expected) << c.why << ": " << e.message() << ": " << last_connect_error();
+    });
+  }
+}
+
+// Servers that keep passwords in old ways. What goes over the wire is known.
+TEST(PgLiar, OldPasswords) {
+  using namespace std::string_literals;
+  const std::string in = message('R', "\0\0\0\0"s) + message('Z', "I");
+  Loop loop;
+  const auto driver = make_postgresql_driver();
+  for (const auto &[ask, answer] : {std::pair(message('R', "\0\0\0\5\1\2\3\4"s), "md5facdc455923b0a58efea84a6d9ee0e76\0"s), std::pair(message('R', "\0\0\0\3"s), "p\0"s)}) {
+    Liar liar({ask, in}, true);
+    loop.run([&]() -> Task<void> {
+      EXPECT_TRUE(co_await driver->pool("postgresql://u:p@127.0.0.1:" + std::to_string(liar.port) + "/d", {.min_size = 1, .max_size = 1, .query_timeout_ms = 0})) << last_connect_error();
+    });
+    EXPECT_TRUE(liar.heard().starts_with(message('p', answer)));
+  }
 }
 
 } // namespace
