@@ -17,6 +17,10 @@ class StatementCache {
 public:
   explicit StatementCache(size_t most) : most_(most) {}
   [[nodiscard]] bool is_on() const noexcept { return most_ != 0; }
+  void clear() {
+    by_text_.clear();
+    order_.clear();
+  }
 
   /// The statement, made if there is none. `on_evicted(T &)` is told which one has to go for it.
   template <typename F>
