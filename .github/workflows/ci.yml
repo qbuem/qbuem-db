@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  STACK_REF: f6edca86b128aeaa527304ce44bd5184f74c364c # of qbuem-stack: what becomes v4.0.0
+  STACK_REF: v4.0.0 # of qbuem-stack
 
 jobs:
   # ── Every driver against its real server, warnings are errors ──────────────
