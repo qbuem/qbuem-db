@@ -387,7 +387,7 @@ TEST_P(Tls, CutAnywhere) {
       const auto n = co_await with_timeout((*t)->read(b), 5s);
       EXPECT_TRUE(!n || *n == 0);
       EXPECT_NE(n.error_or(std::error_code{}), std::errc::timed_out);
-      if (!r) EXPECT_FALSE(co_await (*t)->write(b));
+      if (!r) { EXPECT_FALSE(co_await (*t)->write(b)); }
     }
   }(s.port));
 }
