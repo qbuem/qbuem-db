@@ -6,7 +6,10 @@
 # sqlite3_driver, redis_client.
 
 include(CMakeFindDependencyMacro)
-find_dependency(qbuem-stack 3)
+find_dependency(qbuem-stack 4)
+if(@QBUEM_DB_TLS@)
+    find_dependency(OpenSSL 3.0) # for qbuem-db::tls
+endif()
 # A static library needs what it is made of from whoever links it.
 if("@_package_needs_sqlite@")
     find_dependency(SQLite3 3.37)

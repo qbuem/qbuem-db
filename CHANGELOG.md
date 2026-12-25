@@ -2,12 +2,12 @@
 
 ## 3.0.0
 
-Needs qbuem-stack 3. All drivers are new; the interface of queries, pools and transactions is that of qbuem-stack.
+Needs qbuem-stack 4. All drivers are new; the interface of queries, pools and transactions is that of qbuem-stack.
 
 ### What you have to change
 
 - **CMake.** libpq and libmysqlclient are not used any more, and SQLite comes from the system.
-  `QBUEM_DB_PG_SSL` is gone: TLS is there if OpenSSL is.
+  `QBUEM_DB_PG_SSL` is gone: TLS is there if OpenSSL is, unless `QBUEM_DB_TLS` is off. `qbuem-db::tls` has it for programs too: qbuem-stack has none since 4.0.0.
 - **Names.** Everything is in `qbuem::db`, Redis in `qbuem::redis`. `qbuem_routine` still works.
 - **PostgreSQL.** `PGHOST` and the like, `.pgpass` and service files are not read any more. An unknown
   parameter in the DSN is an error. `sslmode=verify-ca` is refused: use `verify-full`.

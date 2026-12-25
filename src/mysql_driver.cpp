@@ -16,7 +16,7 @@
 #include <qbuem/net/tcp_stream.hpp>
 #include <qbuem/net/unix_socket.hpp>
 #ifdef QBUEM_DB_HAS_TLS
-#include <qbuem/transport/tls_transport.hpp>
+#include <qbuem/db/tls.hpp>
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>

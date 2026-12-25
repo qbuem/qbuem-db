@@ -32,7 +32,7 @@ args.add_argument("files", nargs="*")
 opt = args.parse_args()
 
 cxx = os.environ.get("CXX", "c++")
-flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include"), "-I", os.environ.get("STACK", str(ROOT.parent / "qbuem-stack")) + "/include"]
+flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include"), "-I", str(ROOT / "tls/include"), "-I", os.environ.get("STACK", str(ROOT.parent / "qbuem-stack")) + "/include"]
 if "clang" in cxx or sys.platform == "darwin" and cxx == "c++":
     flags += ["-fexperimental-library"]
 flags += os.environ.get("CXXFLAGS", "").split()

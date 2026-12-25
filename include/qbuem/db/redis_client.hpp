@@ -90,7 +90,7 @@ struct RedisConfig {
    */
   uint32_t timeout_ms = 5000;
   /**
-   * @brief Makes the connection, for a TLS context of your own: `tls_connector(context)`.
+   * @brief Makes the connection, for a TLS context of your own: `db::tls_connector(context)` of tls.hpp.
    *
    * Without it `rediss://` checks the server against the certificates of the system.
    */

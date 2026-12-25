@@ -30,7 +30,8 @@ Task<Result<std::string>> name_of(IConnectionPool &pool, int64_t id) {
 | `qbuem-db::orm` | [`orm.hpp`](include/qbuem/db/orm.hpp) | header only |
 | `qbuem-db::migration` | [`migrator.hpp`](include/qbuem/db/migration/migrator.hpp) | header only |
 
-TLS needs OpenSSL. Each header begins with the whole documentation of its component: DSN, types,
+TLS needs OpenSSL 3; without it, or with `-DQBUEM_DB_TLS=OFF`, everything else is there. `qbuem-db::tls` has it for programs too:
+[`tls.hpp`](tls/include/qbuem/db/tls.hpp) gives a `FetchClient` https. Each header begins with the whole documentation of its component: DSN, types,
 limits.
 
 ## When to use it, and when not
@@ -58,7 +59,7 @@ target_link_libraries(app PRIVATE qbuem-db::postgresql_driver qbuem-db::orm)
 ```
 
 or, once it is installed, `find_package(qbuem-db 3 REQUIRED COMPONENTS postgresql_driver orm)`.
-qbuem-stack is taken from the project if it has it, then from the system, and is fetched otherwise.
+qbuem-stack 4 is taken from the project if it has it, then from the system, and is fetched otherwise.
 Linux and macOS; GCC 13, Clang 18, Apple clang, or newer. `-DQBUEM_DB_MYSQL=OFF` and the like leave out what
 you do not need.
 

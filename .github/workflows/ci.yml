@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  STACK_REF: v3.0.0 # of qbuem-stack
+  STACK_REF: f6edca86b128aeaa527304ce44bd5184f74c364c # of qbuem-stack: what becomes v4.0.0
 
 jobs:
   # ── Every driver against its real server, warnings are errors ──────────────
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
       - name: Install packages
-        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev libsqlite3-dev ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} libssl-dev libsqlite3-dev ninja-build
       - name: TSan needs its shadow memory at a fixed place
         if: matrix.sanitize == 'tsan'
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev libsqlite3-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 libssl-dev libsqlite3-dev
       - run: >
           cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_DB_BUILD_TESTS=OFF
           -DQBUEM_DB_BUILD_BENCH=OFF -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
