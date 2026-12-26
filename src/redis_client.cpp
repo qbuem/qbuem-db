@@ -10,7 +10,7 @@
 #include <qbuem/net/unix_socket.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #ifdef QBUEM_DB_HAS_TLS
-#include <qbuem/transport/tls_transport.hpp>
+#include <qbuem/db/tls.hpp>
 #endif
 
 #include <algorithm>
@@ -151,9 +151,9 @@ Task<Result<WirePtr>> open(const RedisConfig &config) {
     RedisConfig::Connector connector = config.connector;
 #ifdef QBUEM_DB_HAS_TLS
     if (!connector) {
-      static const auto context = TlsContext::client();
+      static const auto context = db::TlsContext::client();
       if (!context) co_return refused(DbError::ConnectionFailed, context.error().message());
-      connector = tls_connector(*context);
+      connector = db::tls_connector(*context);
     }
 #endif
     if (!connector) co_return refused(DbError::ConnectionFailed, "built without TLS: give a connector");

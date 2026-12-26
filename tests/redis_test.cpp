@@ -4,7 +4,7 @@
 #include "on_reactor.hpp"
 
 #include <qbuem/core/cancel.hpp>
-#include <qbuem/transport/tls_transport.hpp>
+#include <qbuem/db/tls.hpp>
 
 #include <qbuem/core/awaiters.hpp>
 
@@ -577,9 +577,9 @@ TEST_F(Redis, Tls) {
     EXPECT_EQ(error_of(co_await RedisClient::connect(tls)), DbError::ConnectionFailed);
     EXPECT_NE(qbuem::db::last_connect_error(), "");
     auto config = must(RedisConfig::from(tls));
-    qbuem::TlsContext::Options options;
+    qbuem::db::TlsContext::Options options;
     options.ca_file = ca;
-    config.connector = qbuem::tls_connector(*qbuem::TlsContext::client(options));
+    config.connector = qbuem::db::tls_connector(*qbuem::db::TlsContext::client(options));
     auto r = must(co_await RedisClient::connect(config));
     if (!r) co_return;
     const std::string big(3'000'000, 'x');
