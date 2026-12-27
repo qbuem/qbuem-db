@@ -113,6 +113,7 @@ struct Wire {
   RespParser parser;
   Task<void> reader = Task<void>(nullptr);
   Task<void> writer = Task<void>(nullptr);
+  std::unique_ptr<Wire> next; ///< Of those that are to be buried.
 
   [[nodiscard]] int fd() const noexcept { return tcp.fd(); }
   void leave_reactor() noexcept { other != nullptr ? other->leave_reactor() : tcp.leave_reactor(); }
@@ -306,7 +307,7 @@ public:
     if (!slots_.empty() || session_ != Session::None || state_ == State::Connecting) { // whatever it was: not for the next one
       connecting_ = Task<void>(nullptr);
       fail_all(DbError::ConnectionLost, "the connection was given back");
-      if (wire_) graves_.push_back(std::move(wire_));
+      const WirePtr dead = std::move(wire_);
       out_.clear();
       state_ = State::Down;
       session_ = Session::None;
@@ -314,7 +315,7 @@ public:
     }
     if (buries_) reactor_->cancel_soon(&bury_);
     buries_ = false;
-    graves_.clear();
+    graves_.reset();
     if (wire_) wire_->leave_reactor();
     if (watch_) watch_->connection = nullptr;
     watch_.reset();
@@ -364,9 +365,14 @@ private:
     fail(c, e, text);
     return nullptr;
   }
-  void fail(CallBase &c, std::error_code e, std::string_view text) {
+  void fail(CallBase &c, std::error_code e, std::string_view text) noexcept {
     c.error_ = e;
-    c.value_ = RedisValue::error(std::string(text));
+    std::string why;
+    try {
+      why = text;
+    } catch (const std::bad_alloc &) { // then without it
+    }
+    c.value_ = RedisValue::error(std::move(why));
     c.message_ = message_;
     arrive(c);
   }
@@ -378,7 +384,7 @@ private:
     reactor_->run_soon(&c);
   }
   /// @param is_late The first call has waited too long; those in line behind it are only unlucky.
-  void fail_all(std::error_code e, std::string_view text, bool is_late = false) {
+  void fail_all(std::error_code e, std::string_view text, bool is_late = false) noexcept {
     const CallBase *late = is_late && !slots_.empty() ? slots_.front().call : nullptr;
     while (!slots_.empty()) {
       const Slot s = slots_.front();
@@ -418,32 +424,37 @@ private:
 
   void use(WirePtr w) {
     wire_ = std::move(w);
+    wire_->reader = read(*wire_); // first: this may throw
     state_ = State::Up;
     const auto now = Clock::now();
     for (size_t i = 0; i < slots_.size(); ++i) // their time begins now
       if (slots_[i].since < now) slots_[i].since = now;
-    wire_->reader = read(*wire_);
     wire_->reader.start(); // up to the point where it waits for something to do
   }
   Task<void> reconnect() {
-    auto w = co_await open_in_time(config_);
-    if (!w) {
-      state_ = State::Down;
-      out_.clear();
-      if (session_ != Session::None) session_ = session_ == Session::Open ? Session::Lost : Session::None;
-      fail_all(w.error(), std::string(db::last_connect_error()));
-      co_return;
+    try {
+      auto w = co_await open_in_time(config_);
+      if (!w) {
+        state_ = State::Down;
+        out_.clear();
+        if (session_ != Session::None) session_ = session_ == Session::Open ? Session::Lost : Session::None;
+        fail_all(w.error(), std::string(db::last_connect_error()));
+        co_return;
+      }
+      use(std::move(*w));
+      flush();
+    } catch (...) {
+      give_in();
     }
-    use(std::move(*w));
-    flush();
   }
 
   /// Calls of which nothing has been sent go to the next connection, the others get an error.
-  void lose(std::string_view why, bool is_late = false) {
+  void lose(std::string_view why, bool is_late = false) noexcept {
     state_ = State::Down;
     idle_ = nullptr;
     is_writing_ = false;
-    graves_.push_back(std::move(wire_)); // its coroutines may be what is running
+    wire_->next = std::move(graves_); // its coroutines may be what is running
+    graves_ = std::move(wire_);
     if (!buries_) {
       buries_ = true;
       reactor_->run_soon(&bury_);
@@ -458,6 +469,18 @@ private:
     if (!slots_.empty()) schedule();
   }
 
+  /// There was no memory for something that only the calls can be told of: they would wait for ever.
+  void give_in() noexcept {
+    if (state_ == State::Up) {
+      has_sent_ = true; // or a part of it
+      return lose("no memory");
+    }
+    state_ = State::Down;
+    out_.clear();
+    if (session_ != Session::None) session_ = session_ == Session::Open ? Session::Lost : Session::None;
+    fail_all(std::make_error_code(std::errc::not_enough_memory), "no memory");
+  }
+
   void schedule() {
     if (is_queued_) return;
     is_queued_ = true;
@@ -465,7 +488,11 @@ private:
   }
   void flush_now() {
     is_queued_ = false;
-    flush();
+    try {
+      flush();
+    } catch (...) {
+      give_in();
+    }
   }
   void flush() {
     if (state_ == State::Down && !slots_.empty()) {
@@ -507,19 +534,23 @@ private:
   }
 
   Task<void> write(Wire &w, size_t done) {
-    std::string now;
-    while (!out_.empty()) {
-      now.swap(out_);
-      const auto r = co_await w.send_all(std::string_view(now).substr(done));
-      done = 0;
-      if (wire_.get() != &w) co_return; // broken meanwhile
-      if (!r) {
-        lose(r.error().message());
-        co_return;
+    try {
+      std::string now;
+      while (!out_.empty()) {
+        now.swap(out_);
+        const auto r = co_await w.send_all(std::string_view(now).substr(done));
+        done = 0;
+        if (wire_.get() != &w) co_return; // broken meanwhile
+        if (!r) {
+          lose(r.error().message());
+          co_return;
+        }
+        clear(now);
       }
-      clear(now);
+      is_writing_ = false;
+    } catch (...) {
+      if (wire_.get() == &w) give_in();
     }
-    is_writing_ = false;
   }
 
   struct Idle {
@@ -529,40 +560,43 @@ private:
     void await_resume() const noexcept {}
   };
   Task<void> read(Wire &w) {
-    bool has_begun = false;
-    while (true) {
-      // Without anybody who waits it has nothing to do with the reactor, which may end before the client does.
-      if (slots_.empty() || !has_begun) co_await Idle{this};
-      has_begun = true;
-      const auto room = w.room();
-      Result<size_t> n;
-      if (w.other != nullptr) n = co_await w.other->read(std::as_writable_bytes(room));
-      else n = co_await w.tcp.read(std::as_writable_bytes(room));
-      if (wire_.get() != &w) co_return; // broken meanwhile
-      if (!n || *n == 0) {
-        lose(n ? "the server has closed the connection" : n.error().message());
-        co_return;
-      }
-      if (!has_sent_) { // the server says good-bye, for which nobody has asked
-        lose("the server has closed the connection");
-        co_return;
-      }
-      std::string_view data = w.took(room, *n);
+    try {
+      bool has_begun = false;
       while (true) {
-        const auto got = w.parser.parse(data);
-        if (got == RespParser::Got::Nothing) break;
-        if (got == RespParser::Got::Answer && deliver(w.parser.take())) continue;
-        has_sent_ = true;
-        lose("the server does not keep to the protocol");
-        co_return;
+        // Without anybody who waits it has nothing to do with the reactor, which may end before the client does.
+        if (slots_.empty() || !has_begun) co_await Idle{this};
+        has_begun = true;
+        const auto room = w.room();
+        Result<size_t> n;
+        if (w.other != nullptr) n = co_await w.other->read(std::as_writable_bytes(room));
+        else n = co_await w.tcp.read(std::as_writable_bytes(room));
+        if (wire_.get() != &w) co_return; // broken meanwhile
+        if (!n || *n == 0) {
+          lose(n ? "the server has closed the connection" : n.error().message());
+          co_return;
+        }
+        if (!has_sent_) { // the server says good-bye, for which nobody has asked
+          lose("the server has closed the connection");
+          co_return;
+        }
+        std::string_view data = w.took(room, *n);
+        while (true) {
+          const auto got = w.parser.parse(data);
+          if (got == RespParser::Got::Nothing) break;
+          if (got == RespParser::Got::Answer && deliver(w.parser.take())) continue;
+          has_sent_ = true;
+          lose("the server does not keep to the protocol");
+          co_return;
+        }
       }
+    } catch (...) {
+      if (wire_.get() == &w) give_in();
     }
   }
 
   void bury() {
     buries_ = false;
-    const auto dead = std::move(graves_);
-    graves_.clear();
+    const WirePtr dead = std::move(graves_);
   }
 
   // ── Time ───────────────────────────────────────────────────────────────────
@@ -571,15 +605,28 @@ private:
   void start_timer() {
     if (config_.timeout_ms == 0 || watch_) return;
     watch_ = std::make_shared<Watch>(this);
-    set_timer(std::chrono::milliseconds(config_.timeout_ms));
+    try {
+      set_timer(std::chrono::milliseconds(config_.timeout_ms));
+    } catch (...) {
+      watch_.reset();
+      throw;
+    }
   }
   void set_timer(std::chrono::nanoseconds t) {
     auto r = reactor_->register_timer(t, [w = watch_](int) {
       if (w->connection != nullptr) w->connection->look_at_the_clock();
     });
-    if (!r) watch_.reset();
+    if (!r) throw std::system_error(r.error()); // without one they could wait for ever
   }
   void look_at_the_clock() {
+    try {
+      look();
+    } catch (...) {
+      watch_.reset();
+      give_in();
+    }
+  }
+  void look() {
     const auto limit = std::chrono::milliseconds(config_.timeout_ms);
     if (slots_.empty() || state_ != State::Up) {
       watch_.reset();
@@ -611,7 +658,7 @@ private:
   WirePtr wire_;
   std::coroutine_handle<> idle_; ///< The reader, when there is nothing to read.
   Task<void> connecting_ = Task<void>(nullptr);
-  std::vector<WirePtr> graves_;
+  WirePtr graves_;
   std::shared_ptr<Watch> watch_;
   std::shared_ptr<std::string> message_ = std::make_shared<std::string>();
   Later<&RedisConnection::flush_now> flush_{this};
@@ -796,14 +843,29 @@ struct RedisSubscriber::Impl {
   std::string message;
   std::vector<RedisValue> early; ///< Messages that came while `connect()` waited for something else.
 
-  Result<void> broken(std::string why) {
-    message = std::move(why);
+  void give_up() noexcept {
     data = {};
     // A write of another coroutine may be under way on it.
     if (is_writing) ::shutdown(wire->fd(), SHUT_RDWR);
     else wire.reset();
     is_broken = true;
+  }
+  Result<void> broken(std::string why) {
+    message = std::move(why);
+    give_up();
     return std::unexpected(db_error(DbError::ConnectionLost));
+  }
+  /// It is in the list already. All of it or nothing.
+  template <typename... A>
+  void put(std::string_view name, const A &...args) {
+    const size_t size = out.size();
+    try {
+      detail::put_command(out, name, args...);
+    } catch (...) {
+      out.resize(size);
+      give_up(); // the next connection subscribes to what is in the lists
+      throw;
+    }
   }
 
   Task<Result<void>> open() {
@@ -824,23 +886,41 @@ struct RedisSubscriber::Impl {
     is_writing = true;
     std::string now;
     Result<void> r;
-    while (r && !out.empty()) {
-      now.clear();
-      now.swap(out);
-      r = co_await wire->send_all(now);
+    try {
+      while (r && !out.empty()) {
+        now.clear();
+        now.swap(out);
+        r = co_await wire->send_all(now);
+      }
+    } catch (...) { // a part of it may have gone
+      is_writing = false;
+      give_up();
+      throw;
     }
     is_writing = false;
-    if (!r) co_return broken(r.error().message());
+    if (!r) {
+      give_up();
+      message = r.error().message();
+      co_return std::unexpected(db_error(DbError::ConnectionLost));
+    }
     co_return r;
   }
   template <typename... A>
   Task<Result<void>> send(std::string_view name, const A &...args) {
-    detail::put_command(out, name, args...);
+    put(name, args...);
     return flush();
   }
 
-  /// The next thing that the server says.
+  /// The next thing that the server says. After an exception nobody knows what has been read of it: then the connection is given up.
   Task<Result<RedisValue>> hear() {
+    try {
+      co_return co_await hear_one();
+    } catch (...) {
+      if (wire && !is_broken) give_up();
+      throw;
+    }
+  }
+  Task<Result<RedisValue>> hear_one() {
     bool has_asked = false;
     while (true) {
       const auto got = wire->parser.parse(data);

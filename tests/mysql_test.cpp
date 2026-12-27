@@ -184,7 +184,8 @@ TEST_P(MySql, EveryParameterArrivesAsItIs) {
       for (const double d : {0.1, 1e300, 5e-324, -1.7976931348623157e308, 3.0}) {
         const Value p[] = {d};
         auto r = co_await c.query("SELECT ?", p);
-        const IRow *row = r ? co_await (*r)->next() : nullptr;
+        const IRow *row = nullptr;
+        if (r) row = co_await (*r)->next();
         EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<double>() == d) << d;
       }
       // What cannot be right is not sent.
@@ -311,7 +312,8 @@ TEST_P(MySql, ManyRowsAndLargeOnes) {
       const Value p[] = {std::string_view(large).substr(0, size)};
       auto s = co_await c.query("SELECT ?, 7", p);
       EXPECT_TRUE(s) << size << ": " << c.error_message();
-      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (s) row = co_await (*s)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == p[0].get<std::string_view>()) << size;
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{1}).get<int64_t>() == 7) << size;
     }
@@ -742,7 +744,8 @@ TEST_P(MySql, WithTls) {
       const Value p[] = {large};
       auto s = co_await c.query("SELECT ?", p);
       EXPECT_TRUE(s) << c.error_message();
-      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (s) row = co_await (*s)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == large);
       s->reset();
       co_await allow_series(c, is_maria);

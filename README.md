@@ -59,7 +59,7 @@ target_link_libraries(app PRIVATE qbuem-db::postgresql_driver qbuem-db::orm)
 ```
 
 or, once it is installed, `find_package(qbuem-db 3 REQUIRED COMPONENTS postgresql_driver orm)`.
-qbuem-stack 4 is taken from the project if it has it, then from the system, and is fetched otherwise.
+qbuem-stack 4.2 or later is taken from the project if it has it, then from the system, and is fetched otherwise.
 Linux and macOS; GCC 13, Clang 18, Apple clang, or newer. `-DQBUEM_DB_MYSQL=OFF` and the like leave out what
 you do not need.
 

@@ -10,7 +10,9 @@
 #include <qbuem/net/tcp_stream.hpp>
 
 #include <cerrno>
+#include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -61,18 +63,42 @@ struct Link {
   }
 
   /// Give up. Whoever holds the other end notices, and nothing that arrives late is mixed up.
-  void lose(std::string_view why) {
-    if (!why.empty()) error = why;
+  void lose(std::string_view why) noexcept {
+    if (!why.empty()) say(why);
     is_lost = true;
     if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
   }
-  std::error_code lost(std::error_code e = {}) {
+  /// The reason of an error. Without memory for it there is none.
+  void say(std::string_view why) noexcept {
+    try {
+      error = why;
+    } catch (const std::bad_alloc &) {
+      error.clear();
+    }
+  }
+  std::error_code lost(std::error_code e = {}) noexcept {
     if (e == std::errc::timed_out) {
       lose("no answer in time");
       return DbError::StatementTimeout;
     }
-    if (!is_lost) lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
+    if (is_lost) return DbError::ConnectionLost;
+    try {
+      lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
+    } catch (const std::bad_alloc &) {
+      lose({});
+    }
     return DbError::ConnectionLost;
+  }
+
+  /// `flush()` of a new command. If it throws, some of the command may have gone.
+  void begin_to_send() {
+    sent = 0;
+    try {
+      (void)flush();
+    } catch (...) {
+      lose("no memory");
+      throw;
+    }
   }
 
   /// Send what the socket takes. False if it is full. With TLS see `send_secure()`.
@@ -162,17 +188,21 @@ private:
   size_t beyond_;
 };
 
-/// Held while a coroutine uses the session.
+/// Held while a coroutine uses the session. An exception ends that: nobody knows how much of the answer has been read.
 class Running {
 public:
-  explicit Running(Link &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)) {}
+  explicit Running(Link &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)), thrown_(std::uncaught_exceptions()) {}
   Running(const Running &) = delete;
   Running &operator=(const Running &) = delete;
-  ~Running() { s_.is_running = was_; }
+  ~Running() {
+    if (std::uncaught_exceptions() > thrown_) s_.lose("no memory");
+    s_.is_running = was_;
+  }
 
 private:
   Link &s_;
   bool was_;
+  int thrown_;
 };
 
 /// Wait until TLS has sent the command. Nothing can be read before that.

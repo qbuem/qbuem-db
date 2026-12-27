@@ -1,5 +1,20 @@
 # Changes
 
+## 3.1.0 (not released)
+
+Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of every driver was made to fail once.
+
+- An answer that was to come within a time could be waited for without any limit if there was no memory for the timer. Now that is an error.
+- SQLite: a statement in a thread that ran out of memory left its coroutine asleep for ever, and nobody else could write.
+  Standing in line, being woken, and giving back a statement need no memory any more.
+- SQLite: if there was no memory to undo a transaction that nobody had ended, the connection stayed in it, and what the next user wrote was a part of it and
+  could get lost. `ROLLBACK` is prepared when the connection is opened now, and until it has worked the connection does nothing else.
+- SQLite: a text for which SQLite had no memory was read as an empty one. Now it is an error.
+- Redis: calls could wait for ever if there was no memory for the connection, for a command or for the timer. Now they fail.
+- PostgreSQL, MySQL: closing a connection, or dropping rows, a statement or a transaction, could end the program.
+  A transaction that could not be undone for want of memory is undone before the next command.
+- PostgreSQL, MySQL: a connection is given up if there was no memory in the middle of an answer or a command. It was used again.
+
 ## 3.0.0
 
 Needs qbuem-stack 4. All drivers are new; the interface of queries, pools and transactions is that of qbuem-stack.

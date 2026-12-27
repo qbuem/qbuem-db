@@ -143,7 +143,8 @@ Task<void> work(IConnectionPool &pool, int id, int rounds, Tally &t) {
       const std::string text = std::to_string(id) + ":" + std::to_string(i) + std::string(rng() % 10 == 0 ? rng() % 60'000 : rng() % 100, 'x');
       const Value p[] = {text};
       auto r = co_await c.query("SELECT REPLACE($1, '~', '~')", p);
-      const IRow *row = r ? co_await (*r)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (r) row = co_await (*r)->next();
       if (row != nullptr) {
         EXPECT_EQ(row->get(uint16_t{0}).get<std::string_view>(), text);
       }

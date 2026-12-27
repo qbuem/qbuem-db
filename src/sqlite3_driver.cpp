@@ -19,10 +19,10 @@
 #include <coroutine>
 #include <cstdint>
 #include <cstdlib>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -51,23 +51,26 @@ OffloadPool &common_threads() {
   return *pool;
 }
 
-/// Run `fn` in a thread that may block. If there is none any more, in this one.
+/// Run `fn` in a thread that may block. If there is none any more, or no memory to tell one, in this one.
 template <typename F>
-void in_other(OffloadPool &pool, F fn) {
-  auto shared = std::make_shared<F>(std::move(fn));
+void in_other(OffloadPool &pool, F fn) noexcept {
+  std::shared_ptr<F> shared;
   bool taken = false;
   try {
+    shared = std::make_shared<F>(std::move(fn));
     taken = pool.submit([shared] {
       t_is_worker = true;
       (*shared)();
     });
-  } catch (const std::system_error &) { // no thread can be created
+  } catch (...) { // no thread can be created, or no memory: then `fn` is still here
   }
-  if (!taken) (*shared)();
+  if (taken) return;
+  if (shared != nullptr) (*shared)();
+  else fn(); // NOLINT(clang-analyzer-cplusplus.Move): it is moved after the allocation, which is the only thing that fails
 }
 /// The same, but this one will do if it may block.
 template <typename F>
-void in_worker(OffloadPool &pool, F fn) {
+void in_worker(OffloadPool &pool, F fn) noexcept {
   if (t_is_worker) fn();
   else in_other(pool, std::move(fn));
 }
@@ -101,19 +104,20 @@ using JobPtr = std::shared_ptr<Job>;
 class Turn {
 public:
   /// False: `job` is in line now, and whoever leaves gets it from leave().
-  bool enter(const JobPtr &job);
+  bool enter(const JobPtr &job) noexcept;
   bool try_enter() {
     const std::scoped_lock lock(mutex_);
     return !std::exchange(taken_, true);
   }
   /// The one whose turn it is now, if anybody waits.
-  [[nodiscard]] JobPtr leave();
+  [[nodiscard]] JobPtr leave() noexcept;
   /// False if it is not in line any more.
-  bool remove(const Job &job);
+  bool remove(const Job &job) noexcept;
 
 private:
   std::mutex mutex_;
-  std::deque<JobPtr> line_;
+  JobPtr first_; ///< Linked by `Job::next`: to stand in line needs no memory.
+  Job *last_ = nullptr;
   bool taken_ = false;
 };
 
@@ -156,6 +160,12 @@ struct Session;
 using SessionPtr = std::shared_ptr<Session>;
 using Names = std::vector<std::string>;
 
+/// Of a statement that nobody needs any more. Made together with it, so that its end needs no memory.
+struct Grave {
+  sqlite3_stmt *stmt = nullptr;
+  std::unique_ptr<Grave> next;
+};
+
 struct Prepared {
   Prepared() = default;
   Prepared(const Prepared &) = delete;
@@ -165,6 +175,8 @@ struct Prepared {
   std::string sql;
   Session *session = nullptr; ///< Outlives it.
   sqlite3_stmt *stmt = nullptr;
+  std::unique_ptr<Grave> grave = std::make_unique<Grave>();
+  std::shared_ptr<Prepared> next; ///< In Session::to_reset.
   std::vector<uint16_t> order; ///< Which value belongs to each placeholder, from 0.
   size_t params = 0;
   std::shared_ptr<const Names> names;
@@ -198,48 +210,67 @@ struct Session : std::enable_shared_from_this<Session> {
     const std::scoped_lock lock(gate);
     pending.fetch_add(1, std::memory_order_relaxed);
   }
-  void end_job() {
+  void end_job() noexcept {
     const std::scoped_lock lock(gate);
     if (pending.load(std::memory_order_relaxed) == 1) do_chores(); // what has come since
     pending.fetch_sub(1, std::memory_order_release);
   }
 
-  /// In a job, before and after its work: a transaction that was given up must not get more.
-  void chores_of_job() {
+  /// In a job, before and after its work: a transaction that was given up must not get more. False: it is still there.
+  bool chores_of_job() noexcept {
     const std::scoped_lock lock(gate);
     do_chores();
+    return !owes_rollback;
   }
+  /// The same while there are no jobs.
+  bool is_rid_of_transaction() noexcept { return !owes_rollback || chores_of_job(); }
 
   /// A statement is not needed any more, or only the next time.
-  void finalize(sqlite3_stmt *stmt) {
+  void finalize(std::unique_ptr<Grave> g) noexcept {
     const std::scoped_lock lock(gate);
-    to_finalize.push_back(stmt);
+    g->next = std::move(to_finalize);
+    to_finalize = std::move(g);
     if (pending.load(std::memory_order_acquire) == 0) do_chores();
   }
-  void put_back(PreparedPtr p) {
+  void put_back(PreparedPtr p) noexcept {
     const std::scoped_lock lock(gate);
-    to_reset.push_back(std::move(p));
+    p->next = std::move(to_reset);
+    to_reset = std::move(p);
     if (pending.load(std::memory_order_acquire) == 0) do_chores();
   }
   /// Undo the transaction, now or after the jobs.
-  void abandon_transaction() {
+  void abandon_transaction() noexcept {
     const std::scoped_lock lock(gate);
     owes_rollback = true;
     in_ours = false;
     if (pending.load(std::memory_order_acquire) == 0) do_chores();
   }
 
+  /// The code of SQLite.
+  [[nodiscard]] int roll_back() const noexcept {
+    (void)sqlite3_step(undo);
+    return sqlite3_reset(undo);
+  }
+
   /// After whatever may have ended a transaction. In a worker the next writer is returned, to be run.
-  [[nodiscard]] JobPtr pass_turn();
+  [[nodiscard]] JobPtr pass_turn() noexcept;
 
   /// For an error that is not from SQLite. A job may be writing its own.
-  std::error_code say(std::string text, DbError e) {
-    if (!has_jobs()) error = std::move(text);
+  std::error_code say(std::string_view text, DbError e) noexcept {
+    if (!has_jobs()) set_error(text);
     return e;
   }
+  void set_error(std::string_view text) noexcept {
+    try {
+      error = text;
+    } catch (const std::bad_alloc &) { // then without a reason
+      error.clear();
+    }
+  }
   /// Take over what SQLite says about its error.
-  std::error_code failed(int code, DbError otherwise) {
-    error = code == SQLITE_MISUSE ? sqlite3_errstr(code) : sqlite3_errmsg(db);
+  std::error_code failed(int code, DbError otherwise) noexcept {
+    set_error(code == SQLITE_MISUSE ? sqlite3_errstr(code) : sqlite3_errmsg(db));
+    if ((code & 0xFF) == SQLITE_NOMEM) return std::make_error_code(std::errc::not_enough_memory);
     switch (code) {
     case SQLITE_BUSY_SNAPSHOT: return DbError::SerializationFailure;
     case SQLITE_CONSTRAINT_UNIQUE:
@@ -260,6 +291,7 @@ struct Session : std::enable_shared_from_this<Session> {
 
   DatabasePtr database;
   sqlite3 *db = nullptr;
+  sqlite3_stmt *undo = nullptr; ///< ROLLBACK. Made when the database is opened: later there may be no memory for it.
   detail::StatementCache<Prepared> statements;
   std::string error;
 
@@ -277,45 +309,56 @@ struct Session : std::enable_shared_from_this<Session> {
   std::mutex mutex;          ///< Of jobs.
   std::recursive_mutex gate; ///< For what follows. Never held for long.
   std::atomic<uint32_t> pending{0};
-  std::vector<sqlite3_stmt *> to_finalize;
-  std::vector<PreparedPtr> to_reset;
+  std::unique_ptr<Grave> to_finalize;
+  PreparedPtr to_reset;
   bool owes_rollback = false;
 
 private:
-  void do_chores() {
-    while (!to_reset.empty()) {
-      const PreparedPtr p = std::move(to_reset.back()); // maybe the last hold: that is one to finalize
-      to_reset.pop_back();
+  void do_chores() noexcept {
+    while (to_reset != nullptr) {
+      const PreparedPtr p = std::move(to_reset); // maybe the last hold: that is one to finalize
+      to_reset = std::move(p->next);
       (void)sqlite3_reset(p->stmt);
       p->is_in_use = false;
     }
-    while (!to_finalize.empty()) {
-      (void)sqlite3_finalize(to_finalize.back());
-      to_finalize.pop_back();
+    while (to_finalize != nullptr) {
+      const std::unique_ptr<Grave> g = std::move(to_finalize);
+      to_finalize = std::move(g->next);
+      (void)sqlite3_finalize(g->stmt);
     }
-    if (!std::exchange(owes_rollback, false)) return;
+    if (!owes_rollback) return;
     stop_at = kNever;
     is_cancelled = nullptr;
-    if (in_transaction()) (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    if (in_transaction()) (void)roll_back();
+    if (in_transaction()) return; // no memory even for that: again before the next command, which must not become a part of it
+    owes_rollback = false;
     JobPtr next = pass_turn();
     if (next != nullptr) start(std::move(next));
   }
-  void start(JobPtr job) const; ///< In another thread.
+  void start(JobPtr job) const noexcept; ///< In another thread.
 };
 
 Prepared::~Prepared() {
-  if (stmt != nullptr) session->finalize(stmt);
+  if (stmt == nullptr) return;
+  grave->stmt = stmt;
+  session->finalize(std::move(grave));
 }
 
 constexpr const char *kUndone = "the transaction was undone by an error before";
 
 /// Work for another thread, on behalf of a coroutine.
-struct Job {
+struct Job : qbuem::detail::ComesBack<Job> {
+  void come_back() const {
+    if (waiter) waiter.resume();
+  }
   SessionPtr session;
   UniqueFunction<void()> fn;
+  std::exception_ptr thrown; ///< By `fn`.
+  JobPtr next;               ///< In the line of Turn.
   bool writes = false;
   bool in_ours = false; ///< It belongs to a transaction,
   bool is_undone = false; ///< which was over already.
+  bool is_blocked = false; ///< By a transaction of somebody else that cannot be undone.
   Clock::time_point deadline = kNever;
   std::atomic<bool> is_cancelled{false};
   bool is_in_line = false; ///< Under the lock of Turn.
@@ -324,38 +367,48 @@ struct Job {
   std::coroutine_handle<> waiter; ///< Only for the thread of the reactor.
 };
 
-bool Turn::enter(const JobPtr &job) {
+bool Turn::enter(const JobPtr &job) noexcept {
   const std::scoped_lock lock(mutex_);
   if (!taken_) {
     taken_ = job->got_turn = true;
     return true;
   }
-  line_.push_back(job);
+  if (first_ == nullptr) first_ = job;
+  else last_->next = job;
+  last_ = job.get();
   job->is_in_line = true;
   return false;
 }
-JobPtr Turn::leave() {
+JobPtr Turn::leave() noexcept {
   const std::scoped_lock lock(mutex_);
-  if (line_.empty()) {
+  if (first_ == nullptr) {
     taken_ = false;
     return nullptr;
   }
-  JobPtr job = std::move(line_.front());
-  line_.pop_front();
+  JobPtr job = std::move(first_);
+  first_ = std::move(job->next);
+  if (first_ == nullptr) last_ = nullptr;
   job->is_in_line = false;
   job->got_turn = true;
   return job;
 }
-bool Turn::remove(const Job &job) {
+bool Turn::remove(const Job &job) noexcept {
   const std::scoped_lock lock(mutex_);
   if (!job.is_in_line) return false;
-  const auto it = std::ranges::find(line_, &job, [](const JobPtr &p) { return p.get(); });
-  (*it)->is_in_line = false;
-  line_.erase(it);
+  JobPtr *at = &first_;
+  Job *before = nullptr;
+  while (at->get() != &job) {
+    before = at->get();
+    at = &before->next;
+  }
+  const JobPtr found = std::move(*at); // the caller has another hold on it
+  found->is_in_line = false;
+  *at = std::move(found->next);
+  if (last_ == found.get()) last_ = before;
   return true;
 }
 
-JobPtr Session::pass_turn() {
+JobPtr Session::pass_turn() noexcept {
   if (!has_turn || is_writing()) return nullptr;
   has_turn = false;
   if (std::exchange(log_pages, 0) >= kCheckpointPages) checkpoint(database);
@@ -363,7 +416,7 @@ JobPtr Session::pass_turn() {
 }
 
 /// In a worker: a job, and then those who have waited for it to write.
-void work(JobPtr job) {
+void work(JobPtr job) noexcept {
   while (job != nullptr) {
     Session &s = *job->session;
     JobPtr next;
@@ -376,9 +429,15 @@ void work(JobPtr job) {
       s.stop_at = job->deadline;
       s.is_cancelled = &job->is_cancelled;
       s.may_sleep = true;
-      s.chores_of_job();
+      job->is_blocked = !s.chores_of_job();
       job->is_undone = job->in_ours && !s.in_transaction();
-      if (!job->is_undone && !job->is_cancelled.load(std::memory_order_relaxed)) job->fn();
+      if (!job->is_blocked && !job->is_undone && !job->is_cancelled.load(std::memory_order_relaxed)) {
+        try {
+          job->fn();
+        } catch (...) {
+          job->thrown = std::current_exception();
+        }
+      }
       s.is_cancelled = nullptr;
       s.may_sleep = false;
       if (s.log_pages >= kMostPages) {
@@ -387,20 +446,16 @@ void work(JobPtr job) {
         (void)sqlite3_wal_checkpoint_v2(s.db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
       }
       job->fn = {}; // with the last hold on a statement, maybe
-      s.chores_of_job();
+      (void)s.chores_of_job();
       next = s.pass_turn();
     }
     s.end_job();
-    if (const auto link = std::move(job->link)) {
-      (void)link->post([job = std::move(job)] {
-        if (job->waiter) job->waiter.resume();
-      });
-    }
+    if (const auto link = std::move(job->link)) (void)Job::to(*link, std::move(job));
     job = std::move(next);
   }
 }
 
-void Session::start(JobPtr job) const {
+void Session::start(JobPtr job) const noexcept {
   in_other(database->pool, [job = std::move(job)]() mutable { work(std::move(job)); });
 }
 
@@ -442,37 +497,53 @@ public:
     // Often there is no need to wake up a thread only for it to stand in line.
     const bool may_wait = job_->writes && !(was_idle && s.has_turn);
     const bool in_line = may_wait && was_idle && !s.database->turn.enter(job_);
-    if (may_wait && (!was_idle || in_line) && job_->deadline != kNever) {
-      auto t = r->register_timer(std::max(job_->deadline - Clock::now(), Clock::duration(0)), [this](int) {
-        timer_ = -1;
-        give_up();
-      });
-      if (t) timer_ = *t;
+    std::error_code why = std::make_error_code(std::errc::operation_canceled);
+    if (may_wait && (!was_idle || in_line) && !limit(*r)) { // without a timer it could be in line for ever
+      if (in_line && !s.database->turn.remove(*job_)) return true; // it runs already, and looks at the clock itself
+      why = std::make_error_code(std::errc::not_enough_memory);
+    } else {
+      if (in_line) return true;
+      try {
+        if (s.database->pool.submit([job = job_] {
+              t_is_worker = true;
+              work(job);
+            }))
+          return true;
+      } catch (const std::bad_alloc &) {
+        why = std::make_error_code(std::errc::not_enough_memory);
+      } catch (const std::system_error &) { // there is no thread
+      }
     }
-    if (in_line) return true;
-    bool taken = false;
-    try {
-      taken = s.database->pool.submit([job = job_] {
-        t_is_worker = true;
-        work(job);
-      });
-    } catch (const std::system_error &) { // there is no thread
-    }
-    if (taken) return true;
     if (job_->got_turn)
-      if (JobPtr next = s.database->turn.leave(); next != nullptr) std::abort(); // nobody can be in line without threads
+      if (JobPtr next = s.database->turn.leave(); next != nullptr) in_other(s.database->pool, [next]() mutable { work(std::move(next)); });
     s.end_job();
     done();
-    error_ = std::make_error_code(std::errc::operation_canceled);
+    error_ = why;
     return false;
   }
   std::error_code await_resume() {
     done();
+    if (job_->thrown) std::rethrow_exception(job_->thrown);
+    if (!error_ && job_->is_blocked) error_ = std::make_error_code(std::errc::not_enough_memory);
     if (!error_ && job_->is_undone) error_ = job_->session->say(kUndone, DbError::TransactionFailed);
     return error_;
   }
 
 private:
+  /// False if there is no timer.
+  bool limit(Reactor &r) noexcept {
+    if (job_->deadline == kNever) return true;
+    try {
+      auto t = r.register_timer(std::max(job_->deadline - Clock::now(), Clock::duration(0)), [this](int) {
+        timer_ = -1;
+        give_up();
+      });
+      if (t) timer_ = *t;
+      return t.has_value();
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+  }
   void stop_timer() {
     if (timer_ >= 0) (void)reactor_->unregister_timer(std::exchange(timer_, -1));
   }
@@ -497,6 +568,7 @@ private:
 
 Session::~Session() {
   statements.clear();
+  (void)sqlite3_finalize(undo);
   if (db == nullptr) return;
   // The last connection copies the log into the database when it is closed.
   in_worker(database->pool, [d = database, handle = db, turn = has_turn] {
@@ -567,12 +639,13 @@ bool does_little(const Session &s, const Prepared &p) {
     std::ranges::sort(a);
     return a;
   }();
-  sqlite3_stmt *program = nullptr;
+  struct Statement {
+    ~Statement() { (void)sqlite3_finalize(it); }
+    sqlite3_stmt *it = nullptr;
+  } explain;
   const std::string sql = "EXPLAIN " + p.sql;
-  if (sqlite3_prepare_v3(s.db, sql.c_str(), static_cast<int>(sql.size() + 1), 0, &program, nullptr) != SQLITE_OK) {
-    (void)sqlite3_finalize(program);
-    return false;
-  }
+  if (sqlite3_prepare_v3(s.db, sql.c_str(), static_cast<int>(sql.size() + 1), 0, &explain.it, nullptr) != SQLITE_OK) return false;
+  sqlite3_stmt *const program = explain.it;
   std::map<int, int> tables; // of the cursors: the first page, 0 for what is made for this statement
   struct Loop {
     int from;
@@ -598,7 +671,6 @@ bool does_little(const Session &s, const Prepared &p) {
     if (op == "Goto" && p2 != 1 && p2 <= at && std::ranges::find(yields, p2) == yields.end()) is_known = false;
     if (op == "Next") loops.push_back({p2, at, p1});
   }
-  (void)sqlite3_finalize(program);
   if (!is_known || code != SQLITE_DONE) return false;
   // Over the list of an IN, or over what RETURNING has collected.
   for (const Loop &a : loops)
@@ -728,6 +800,7 @@ struct Page {
         break;
       default: continue;
       }
+      if (data == nullptr && (c.type == Value::Type::Text || sqlite3_errcode(sqlite3_db_handle(stmt)) == SQLITE_NOMEM)) throw std::bad_alloc();
       c.size = static_cast<uint32_t>(sqlite3_column_bytes(stmt, i));
       c.offset = bytes.size();
       if (data != nullptr) bytes.append(data, c.size);
@@ -787,9 +860,20 @@ enum class Got : uint8_t {
   Error,
 };
 
-/// Add rows to the page.
+Got read_rows(Cursor &c, bool here, Clock::time_point until);
+/// Add rows to the page. After an exception there are no more: one would be missing.
 /// @param here Not in a worker: then SELECTs only until `until`.
 Got read(Cursor &c, bool here, Clock::time_point until = kNever) {
+  try {
+    return read_rows(c, here, until);
+  } catch (...) {
+    c.error = std::make_error_code(std::errc::not_enough_memory);
+    c.page.clear();
+    c.end();
+    throw;
+  }
+}
+Got read_rows(Cursor &c, bool here, Clock::time_point until) {
   Session &s = *c.session;
   Prepared &p = *c.prepared;
   const auto deadline = s.stop_at;
@@ -925,8 +1009,9 @@ private:
 
 // ─── Running a statement ─────────────────────────────────────────────────────
 
-std::error_code usable(const Session &s) {
+std::error_code usable(Session &s) {
   if (s.in_op) return DbError::Busy;
+  if (!s.has_jobs() && !s.is_rid_of_transaction()) return std::make_error_code(std::errc::not_enough_memory);
   return {};
 }
 /// While there are no jobs.
@@ -958,11 +1043,20 @@ PreparedPtr find(Session &s, std::string_view sql) {
 std::error_code ready(Session &s, Prepared &p, std::span<const Value> values, bool copies, DbError otherwise, bool &later) {
   if (p.stmt == nullptr) {
     const bool here = !s.may_sleep;
-    const int code = prepare(s, p);
-    if (code != SQLITE_OK) {
+    const auto undo = [&p] {
       if (p.stmt != nullptr) (void)sqlite3_finalize(std::exchange(p.stmt, nullptr));
       p.order.clear();
       p.params = 0;
+    };
+    int code = SQLITE_OK;
+    try {
+      code = prepare(s, p);
+    } catch (...) { // it would look complete
+      undo();
+      throw;
+    }
+    if (code != SQLITE_OK) {
+      undo();
       const int kind = code & 0xFF;
       if (here && (kind == SQLITE_BUSY || kind == SQLITE_LOCKED || kind == SQLITE_INTERRUPT)) {
         later = true;
@@ -1061,7 +1155,7 @@ void leave_turn(Session &s) {
 
 /// @param p Of an IStatement. For others it is looked up.
 /// Either `now` is set, or the task gives it.
-Task<Outcome> run(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> values, Outcome &now) {
+Task<Outcome> begin_run(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> values, Outcome &now) {
   const auto wrong = [&](std::error_code e) {
     now = std::unexpected(e);
     return Task<Outcome>(nullptr);
@@ -1103,6 +1197,15 @@ Task<Outcome> run(const SessionPtr &s, PreparedPtr p, std::string_view sql, std:
   return Task<Outcome>(nullptr);
 }
 
+Task<Outcome> run(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> values, Outcome &now) {
+  try {
+    return begin_run(s, std::move(p), sql, values, now);
+  } catch (...) { // or nobody could write any more
+    if (!s->has_jobs()) leave_turn(*s);
+    throw;
+  }
+}
+
 Step<Result<std::unique_ptr<IResultSet>>> rows_of(const SessionPtr &s, PreparedPtr p, std::string_view sql, std::span<const Value> values) {
   using R = Result<std::unique_ptr<IResultSet>>;
   Outcome now;
@@ -1132,7 +1235,7 @@ Step<Result<uint64_t>> count_of(const SessionPtr &s, PreparedPtr p, std::string_
 
 /// BEGIN and the like. BUSY and LOCKED are left to the caller.
 int control(const Session &s, const std::string &sql) {
-  if (sql == "ROLLBACK" && !s.in_transaction()) return SQLITE_OK; // it was undone already
+  if (sql == "ROLLBACK") return s.in_transaction() ? s.roll_back() : SQLITE_OK; // it was undone already
   return sqlite3_exec(s.db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK ? SQLITE_OK : sqlite3_extended_errcode(s.db);
 }
 
@@ -1329,6 +1432,7 @@ std::string open(Session &s) {
   if ((settings.flags & SQLITE_OPEN_READONLY) == 0 && !settings.is_memory) setup += ";PRAGMA journal_mode=" + settings.journal;
   if (control(s, setup) != SQLITE_OK) return why("cannot set up " + settings.path);
   if (control(s, "SELECT count(*) FROM sqlite_schema") != SQLITE_OK) return why("cannot read " + settings.path);
+  if (sqlite3_prepare_v3(s.db, "ROLLBACK", -1, SQLITE_PREPARE_PERSISTENT, &s.undo, nullptr) != SQLITE_OK) return why("cannot set up " + settings.path);
   sqlite3_wal_hook(s.db, committed, &s);
   return {};
 }
@@ -1352,7 +1456,7 @@ Task<Result<std::unique_ptr<IConnection>>> connect(std::shared_ptr<Factory> f) {
   if (s != nullptr) { // whoever had it before may have left something
     s->in_ours = s->in_op = false;
     const auto e = co_await InWorker(s, false, deadline, [s] {
-      if (s->in_transaction()) (void)control(*s, "ROLLBACK");
+      if (s->in_transaction()) s->abandon_transaction(); // done at the end of this
     });
     if (e) co_return std::unexpected(e);
     while (s->has_jobs()) co_await sleep(1); // one that was given up before a thread took it

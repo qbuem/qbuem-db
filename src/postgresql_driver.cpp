@@ -71,6 +71,7 @@ struct Prepared {
   std::shared_ptr<const Columns> columns; ///< As they come with `formats`. Null: there are no rows.
   std::string formats;                    ///< For the Bind.
   bool is_ready = false;                  ///< The server knows it.
+  bool was_sent = false;                  ///< So it may know it.
   bool was_used = false;
 };
 using PreparedPtr = std::shared_ptr<Prepared>;
@@ -85,10 +86,13 @@ struct Session : detail::Link {
   Session &operator=(const Session &) = delete;
   ~Session() {
     if (is_lost || is_running || !answer.is_over()) return;
-    out.clear();
-    { const Message terminate(out, 'X'); } // or the server logs an accident
-    sent = 0;
-    (void)flush();
+    try {
+      out.clear();
+      { const Message terminate(out, 'X'); } // or the server logs an accident
+      sent = 0;
+      (void)flush();
+    } catch (const std::bad_alloc &) { // so it does
+    }
   }
 
   pg::Answer answer;
@@ -148,9 +152,8 @@ struct Session : detail::Link {
     out.clear();
     if (out.capacity() > kMostKept) out.shrink_to_fit();
     for (const std::string &name : closing) Message(out, 'C').raw("S").text(name);
-    closing.clear();
-    begins_ = owes_begin != nullptr;
-    if (begins_) run_unnamed(std::exchange(owes_begin, nullptr));
+    if (owes_begin != nullptr) run_unnamed(owes_begin);
+    has_begun_ = true;
   }
   /// Everything there is to a statement without parameters and rows.
   void run_unnamed(std::string_view sql) {
@@ -163,15 +166,21 @@ struct Session : detail::Link {
     { const Message sync(out, 'S'); }
     send();
   }
+  /// Until here nothing has changed: if there was no memory for the command, the next one tells the server what it has to know.
   void send() {
-    sent = 0;
+    bool begins = false;
+    if (std::exchange(has_begun_, false)) {
+      closing.clear();
+      begins = std::exchange(owes_begin, nullptr) != nullptr;
+    }
     is_rolling_back = false;
-    answer.expect(std::exchange(begins_, false));
-    (void)flush();
+    answer.expect(begins);
+    begin_to_send();
   }
   /// @param sql Empty for a ping.
   void command(std::string_view sql) {
     if (owes_begin == nullptr && !sql.empty()) { // in one message
+      has_begun_ = false;
       out.clear();
       Message(out, 'Q').text(sql);
       return send();
@@ -182,7 +191,7 @@ struct Session : detail::Link {
   }
 
 private:
-  bool begins_ = false;
+  bool has_begun_ = false; ///< `out` has what begin() puts there.
 };
 using SessionPtr = std::shared_ptr<Session>;
 
@@ -198,15 +207,19 @@ Got take(Session &s) {
 std::error_code failure(Session &s, DbError otherwise) { return s.is_lost ? std::error_code(DbError::ConnectionLost) : s.fail(otherwise); }
 
 /// Take what has come of an answer that nobody wants. True if that was all.
-bool skip_answer(Session &s) {
-  while (!s.answer.is_over() && !s.is_lost) {
-    switch (take(s)) {
-    case Got::Nothing: return false;
-    case Got::Copy: s.lose("COPY is not supported"); break;
-    case Got::Error:
-    case Got::Garbage: (void)failure(s, DbError::QueryFailed); break;
-    default: break;
+bool skip_answer(Session &s) noexcept {
+  try {
+    while (!s.answer.is_over() && !s.is_lost) {
+      switch (take(s)) {
+      case Got::Nothing: return false;
+      case Got::Copy: s.lose("COPY is not supported"); break;
+      case Got::Error:
+      case Got::Garbage: (void)failure(s, DbError::QueryFailed); break;
+      default: break;
+      }
     }
+  } catch (const std::bad_alloc &) {
+    s.lose("no memory");
   }
   return true;
 }
@@ -253,10 +266,12 @@ Task<std::error_code> tidy(Session &s) {
     if (const auto e = co_await read_on(s)) co_return e;
   if (s.is_unanswered())
     if (const auto e = co_await skip(s)) co_return e;
-  if (std::exchange(s.owes_rollback, false)) {
+  if (s.owes_rollback) {
     s.owes_begin = nullptr;
-    if (s.in_transaction()) {
-      s.command("ROLLBACK");
+    const bool is_there = s.in_transaction();
+    if (is_there) s.command("ROLLBACK"); // if that throws, it is still owed
+    s.owes_rollback = false;
+    if (is_there) {
       if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
     }
   }
@@ -311,8 +326,13 @@ public:
   [[nodiscard]] uint64_t last_insert_id() const noexcept override { return 0; }
 
   /// Another thread may use the session next.
-  void let_go() {
-    if (!detach()) lose(DbError::ConnectionLost);
+  void let_go() noexcept {
+    try {
+      if (detach()) return;
+    } catch (const std::bad_alloc &) {
+      s_->lose("no memory"); // some of the answer may be gone
+    }
+    lose(DbError::ConnectionLost);
   }
   /// The session is needed for something else. True if these rows can do without it.
   bool detach() {
@@ -331,8 +351,17 @@ public:
 private:
   [[nodiscard]] bool is_attached() const noexcept { return own_ == nullptr && !is_over_; }
 
-  /// The next row, null at the end, or nothing if more has to come.
+  /// The next row, null at the end, or nothing if more has to come. After an exception there are no more: one would be missing.
   std::optional<const IRow *> pull() {
+    try {
+      return pull_one();
+    } catch (...) {
+      if (is_attached()) s_->lose("no memory");
+      lose(std::make_error_code(std::errc::not_enough_memory));
+      throw;
+    }
+  }
+  std::optional<const IRow *> pull_one() {
     pg::Answer &a = own_ != nullptr ? *own_ : s_->answer;
     while (true) {
       switch (own_ != nullptr ? a.next() : take(*s_)) {
@@ -391,7 +420,7 @@ Task<std::error_code> read_on(Session &s) {
   while (s.open != nullptr && !s.open->detach()) {
     const size_t unread = s.answer.in.unread().size();
     if (unread > kMostUnread) {
-      s.error = "the rows of the last query have not all been read";
+      s.say("the rows of the last query have not all been read");
       co_return DbError::Busy;
     }
     if (s.broken || s.answer.has_all()) { // all, and no answer
@@ -429,11 +458,13 @@ struct Outcome {
 /// Send a statement, everything in one go: what is not prepared yet is prepared, bound and executed.
 /// @param put Appends what `put_parameters()` makes.
 template <typename F>
-void send(Session &s, const Prepared *p, std::string_view sql, F put) {
+void send(Session &s, Prepared *p, std::string_view sql, F put) {
   using namespace std::string_view_literals;
   const std::string_view name = p != nullptr ? std::string_view(p->name) : std::string_view{};
   const bool is_ready = p != nullptr && p->is_ready;
   s.begin();
+  // Whoever sent it before may have gone without the answer. The server does not mind if there is none.
+  if (p != nullptr && !is_ready && p->was_sent) Message(s.out, 'C').raw("S").text(name);
   if (!is_ready) Message(s.out, 'P').text(name).text(sql).raw("\0\0"sv);
   if (p != nullptr && !is_ready) Message(s.out, 'D').raw("S").text(name); // for the next time
   {
@@ -446,6 +477,7 @@ void send(Session &s, const Prepared *p, std::string_view sql, F put) {
   }
   if (p == nullptr) Message(s.out, 'D').raw("P").text({});
   Message(s.out, 'E').text({}).raw("\0\0\0\0"sv);
+  if (p != nullptr) p->was_sent = true;
   s.end();
 }
 
@@ -583,7 +615,11 @@ public:
   PgStatement(const PgStatement &) = delete;
   PgStatement &operator=(const PgStatement &) = delete;
   ~PgStatement() override {
-    if (p_.use_count() == 1 && p_->is_ready) s_->closing.push_back(p_->name); // it is not in the cache
+    if (p_.use_count() != 1 || !p_->is_ready) return;
+    try {
+      s_->closing.push_back(std::move(p_->name)); // it is not in the cache
+    } catch (const std::bad_alloc &) { // the server keeps it until the connection ends
+    }
   }
   Step<Result<std::unique_ptr<IResultSet>>> execute(std::span<const Value> params) override { return rows_of(s_, p_, {}, params); }
   Step<Result<uint64_t>> execute_dml(std::span<const Value> params) override { return count_of(s_, p_, {}, params); }
@@ -606,8 +642,12 @@ public:
     }
     if (std::exchange(s_->owes_begin, nullptr) != nullptr || !s_->in_transaction()) return;
     // Send it, and leave the few bytes of the answer to whoever is next.
-    s_->command("ROLLBACK");
-    s_->is_rolling_back = s_->sent == s_->out.size();
+    try {
+      s_->command("ROLLBACK");
+      s_->is_rolling_back = s_->sent == s_->out.size();
+    } catch (const std::bad_alloc &) {
+      s_->owes_rollback = true;
+    }
   }
 
   Step<Result<void>> commit() override { return end(this, true); }
@@ -628,10 +668,12 @@ private:
       if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
     self->is_over_ = true; // whatever the answer: PostgreSQL ends the transaction
     if (std::exchange(s->owes_begin, nullptr) != nullptr) co_return Result<void>{}; // it never heard of it
+    s->owes_rollback = true; // if there is no memory for the command
     s->command(commits ? "COMMIT" : "ROLLBACK");
+    s->owes_rollback = false;
     if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
     if (commits && s->answer.tag != "COMMIT") { // "ROLLBACK": a statement had failed before
-      s->error = "the transaction had failed, and was rolled back";
+      s->say("the transaction had failed, and was rolled back");
       co_return std::unexpected(make_error_code(DbError::TransactionFailed));
     }
     co_return Result<void>{};
@@ -671,6 +713,7 @@ public:
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
       s->begin();
+      if (std::exchange(q->was_sent, true)) Message(s->out, 'C').raw("S").text(q->name); // see send()
       Message(s->out, 'P').text(q->name).text(q->sql).raw("\0\0"sv);
       Message(s->out, 'D').raw("S").text(q->name);
       s->end();
@@ -696,11 +739,12 @@ public:
     // The server hears of it together with the first statement.
     static const auto start = [](const SessionPtr &s, const char *sql) -> R {
       if (s->in_transaction()) { // PostgreSQL would only warn, and the inner end would be that of the outer
-        s->error = "there is a transaction already";
+        s->say("there is a transaction already");
         return std::unexpected(make_error_code(DbError::Busy));
       }
+      auto t = std::make_unique<PgTransaction>(s); // first: whoever does not get it cannot end it
       s->owes_begin = sql;
-      return std::make_unique<PgTransaction>(s);
+      return t;
     };
     if (!needs_tidying(*s_)) return start(s_, kBegin[i]);
     return [](SessionPtr s, const char *sql) -> Task<R> {
@@ -1042,7 +1086,8 @@ Task<Result<void>> log_in(Session &s, const Settings &settings, bool is_private)
         break;
       }
       case 11: {
-        const std::string proof = scram.is_open() ? co_await scram.proof(std::string(rest)) : std::string{};
+        std::string proof;
+        if (scram.is_open()) proof = co_await scram.proof(std::string(rest));
         if (proof.empty()) co_return refused(DbError::AuthenticationFailed, "a wrong challenge");
         e = co_await tell(s, 'p', proof);
         break;

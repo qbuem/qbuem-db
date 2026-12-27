@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  STACK_REF: v4.0.0 # of qbuem-stack
+  STACK_REF: feature/parallel # of qbuem-stack, v4.2.0 once that is out
 
 jobs:
   # ── Every driver against its real server, warnings are errors ──────────────
@@ -52,6 +52,8 @@ jobs:
       - name: Every example in the documentation compiles
         if: ${{ !matrix.sanitize }}
         run: STACK=_stack tool/check_docs.py
+      - name: No co_await where GCC does not look at the condition
+        run: _stack/tool/check_co_await.py include src tests bench README.md
       - run: >
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_DB_WERROR=ON
           -DQBUEM_DB_SANITIZE=${{ matrix.sanitize }} -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
@@ -85,6 +87,7 @@ jobs:
           -DCMAKE_PREFIX_PATH="$(brew --prefix sqlite)" -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
       - run: cmake --build build --parallel 2
       - run: build/tests/qbuem_db_sqlite_test
+      - run: build/tests/qbuem_db_no_memory_test --gtest_filter='*/sqlite'
       - run: build/tests/qbuem_db_orm_test --gtest_filter='OrmSql.*:Migration.*:*SQLite'
       - run: build/tests/qbuem_db_mysql_test --gtest_filter='Placeholders.*:Sha1.*:MySqlWire.*:MySqlLiar.*'
       - run: build/tests/qbuem_db_postgresql_test --gtest_filter='Md5.*:PgWire.*:PgLiar.*'
@@ -110,8 +113,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 libssl-dev libsqlite3-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 clang-tidy-18 clang-tools-18 libgtest-dev libssl-dev libsqlite3-dev
       - run: >
           cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_DB_BUILD_TESTS=OFF
           -DQBUEM_DB_BUILD_BENCH=OFF -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
       - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
+      - name: What must not throw does not need memory either
+        run: STACK=_stack tool/check_noexcept.py --cxx clang++-18

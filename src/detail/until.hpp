@@ -58,16 +58,9 @@ public:
     }
     handle_ = h;
     reactor_ = r;
-    if (!wait()) {
+    if (!guarded([this] { return wait() && limit(); })) {
       stop_waiting();
       return false;
-    }
-    if (deadline_ != kNever) {
-      auto t = r->register_timer(std::max(deadline_ - Clock::now(), Clock::duration(0)), [this](int) {
-        timer_ = -1;
-        end(std::make_error_code(std::errc::timed_out));
-      });
-      if (t) timer_ = *t;
     }
     return true;
   }
@@ -75,8 +68,32 @@ public:
 
 private:
   void turn() {
-    need_ = op_(true);
-    if (need_ == Need::Nothing || !wait()) end(error_);
+    if (!guarded([this] {
+          need_ = op_(true);
+          return need_ != Need::Nothing && wait();
+        }))
+      end(error_);
+  }
+  /// `f()`, or false and an error if it throws: nobody else could wake the coroutine.
+  template <typename F>
+  bool guarded(F f) noexcept {
+    try {
+      return f();
+    } catch (...) {
+      error_ = std::make_error_code(std::errc::not_enough_memory);
+      return false;
+    }
+  }
+  /// Without a timer it would be a wait for ever.
+  bool limit() {
+    if (deadline_ == kNever) return true;
+    auto t = reactor_->register_timer(std::max(deadline_ - Clock::now(), Clock::duration(0)), [this](int) {
+      timer_ = -1;
+      end(std::make_error_code(std::errc::timed_out));
+    });
+    if (t) timer_ = *t;
+    else error_ = t.error();
+    return t.has_value();
   }
   bool wait() {
     if (need_ != Need::Turn) return watch();

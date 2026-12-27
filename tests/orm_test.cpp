@@ -338,7 +338,9 @@ TEST_P(Orm, FirstStatements) {
         {
           auto r = co_await c.query("SELECT n FROM firsts ORDER BY n");
           int n = 0;
-          while (r && co_await (*r)->next()) ++n;
+          EXPECT_TRUE(r);
+          if (r)
+            while (co_await (*r)->next()) ++n;
           EXPECT_EQ(n, 5000);
         }
         EXPECT_EQ((co_await (*tx)->execute("DELETE FROM firsts WHERE n = $1", there)).value_or(0), 1U);
@@ -346,7 +348,9 @@ TEST_P(Orm, FirstStatements) {
         tx = co_await c.begin();
         {
           auto r = co_await c.query("SELECT n FROM firsts ORDER BY n");
-          EXPECT_TRUE(r && co_await (*r)->next());
+          const IRow *first = nullptr;
+          if (r) first = co_await (*r)->next();
+          EXPECT_NE(first, nullptr);
         }
         EXPECT_EQ((co_await (*tx)->execute("DELETE FROM firsts WHERE n = $1", there)).value_or(0), 1U);
         EXPECT_TRUE(co_await (*tx)->rollback());
@@ -375,7 +379,10 @@ TEST_P(Orm, FirstStatements) {
         auto tx = co_await c.begin();
         {
           auto st = co_await c.prepare("INSERT INTO firsts VALUES ($1) /* " + std::to_string(round) + " */");
-          EXPECT_TRUE(st && co_await (*st)->execute_dml(one));
+          EXPECT_TRUE(st);
+          if (st) {
+            EXPECT_TRUE(co_await (*st)->execute_dml(one));
+          }
         }
         EXPECT_TRUE(co_await (*tx)->rollback());
         tx = co_await c.begin();
@@ -387,7 +394,9 @@ TEST_P(Orm, FirstStatements) {
       EXPECT_EQ(co_await all(c, count), "i5000");
       { // the rows are still open when the transaction begins
         auto r = co_await c.query("SELECT n FROM firsts WHERE n < 600 ORDER BY n");
-        EXPECT_TRUE(r && co_await (*r)->next());
+        const IRow *first = nullptr;
+        if (r) first = co_await (*r)->next();
+        EXPECT_NE(first, nullptr);
         auto tx = co_await c.begin();
         EXPECT_TRUE(tx);
         if (tx) {
