@@ -40,6 +40,7 @@ inline constexpr uint16_t kInTransaction = 1;
 inline constexpr uint16_t kMoreResults = 8;
 inline constexpr uint16_t kNoBackslashEscapes = 1U << 9U;
 
+inline constexpr size_t kMostInPacket = 0x4000'0000; ///< The most that max_allowed_packet can be.
 inline constexpr size_t kMaxPart = 0xFFFFFF; ///< A longer payload comes in parts.
 
 /// Whatever an integer is made of, least significant byte first.
@@ -126,6 +127,7 @@ public:
         out_of_turn = number == 0 && n != 0 && (end_ - at < 5 || p[4] == '\xFF');
         if (!out_of_turn) return Got::Garbage;
       }
+      if (total + n > kMostInPacket) return Got::Garbage;
       if (end_ - at < 4 + n) return wait_for(at + 4 + n);
       at += 4 + n;
       total += n;
@@ -153,6 +155,7 @@ public:
       if (end_ - at < 4) return wait_for(at + 4) != Got::Nothing;
       const char *p = data_.get() + at;
       n = load<uint16_t>(p) | size_t{static_cast<uint8_t>(p[2])} << 16U;
+      if (at + n - begin_ > kMostInPacket + kMostInPacket / 1024) return true; // garbage
       if (end_ - at < 4 + n) return wait_for(at + 4 + n) != Got::Nothing;
     }
     return true;

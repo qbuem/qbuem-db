@@ -765,4 +765,33 @@ TEST(PgLiar, OldPasswords) {
   }
 }
 
+// Nobody knows who that is before the login: it may not cost much memory, nor more time than there is.
+TEST(PgLiar, NeverComesToAnEnd) {
+  using namespace std::string_literals;
+  struct Case {
+    std::string first, again;
+  };
+  std::string many;
+  for (int i = 0; i < 3000; ++i) many += message('S', "a\0b\0"s);
+  const std::vector<Case> cases = {{"E\x3f\xff\xff\xff"s, std::string(65536, 'x')}, {message('R', "\0\0\0\0"s), many}, {{}, many}};
+  for (const Case &c : cases) {
+    Liar liar({c.first}, true, c.again);
+    Loop loop;
+    const auto begun = std::chrono::steady_clock::now();
+    loop.run([&]() -> Task<void> {
+      auto pool = co_await make_postgresql_driver()->pool("postgresql://u:p@127.0.0.1:" + std::to_string(liar.port) + "/d", {.min_size = 1, .max_size = 1, .connect_timeout_ms = 300});
+      EXPECT_FALSE(pool);
+      EXPECT_TRUE(!c.first.starts_with('E') || last_connect_error().contains("closed")) << last_connect_error();
+    });
+    EXPECT_LT(std::chrono::steady_clock::now() - begun, 10s);
+  }
+}
+
+TEST_F(PostgreSql, OthersHaveTheirTurnWhileRowsAreRead) {
+  with_pool({.min_size = 1, .max_size = 1}, [](IConnectionPool &pool) -> Task<void> {
+    auto c = co_await pool.acquire();
+    EXPECT_GT(co_await turns_of_others(**c, "SELECT i, 'text ' || i FROM generate_series(1, 500000) i", 500'000), 20);
+  });
+}
+
 } // namespace

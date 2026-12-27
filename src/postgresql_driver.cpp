@@ -318,6 +318,8 @@ public:
       error_ = DbError::Busy;
       return static_cast<const IRow *>(nullptr);
     }
+    if (qbuem::detail::io_turn_is_over()) return after_the_others(this); // many rows may have come at once
+    ++qbuem::detail::t_immediate_io;
     if (const auto r = pull()) return *r;
     return wait(this);
   }
@@ -391,6 +393,17 @@ private:
     }
     is_over_ = true;
     return nullptr;
+  }
+  static Task<const IRow *> after_the_others(Rows *self) {
+    {
+      const SessionPtr s = self->s_;
+      std::optional<Running> running;
+      if (self->own_ == nullptr) running.emplace(*s);
+      co_await qbuem::detail::NextTurn{};
+    }
+    if (self->is_over_) co_return nullptr;
+    if (const auto r = self->pull()) co_return *r;
+    co_return co_await wait(self);
   }
   static Task<const IRow *> wait(Rows *self) {
     const SessionPtr s = self->s_;
@@ -1172,6 +1185,7 @@ Task<Result<SessionPtr>> open(const Settings &settings, const std::string &host,
     if (other && s->secure != nullptr && tls == Tls::Prefer) co_return co_await open(settings, host, port, Tls::Disable);
     co_return std::unexpected(r.error());
   }
+  s->most_unread = SIZE_MAX;
   if (settings.query_timeout != 0) {
     s->command("SET statement_timeout = " + std::to_string(settings.query_timeout));
     if (co_await finish(*s, DbError::ConnectionFailed)) co_return refused(s->error);

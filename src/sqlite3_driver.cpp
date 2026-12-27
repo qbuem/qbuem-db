@@ -980,6 +980,8 @@ public:
 
   Step<const IRow *> next() override {
     if (at_ < c_->page.rows) {
+      if (qbuem::detail::io_turn_is_over()) return after_the_others(); // a page can be long
+      ++qbuem::detail::t_immediate_io;
       columns_ = c_->names->size();
       cells_ = c_->page.cells.data() + at_++ * columns_;
       return static_cast<const IRow *>(this);
@@ -1019,6 +1021,10 @@ public:
   }
 
 private:
+  Task<const IRow *> after_the_others() {
+    co_await qbuem::detail::NextTurn{};
+    co_return co_await next();
+  }
   Task<const IRow *> more() {
     // The page is the job's while it runs, also if this is destroyed.
     const CursorPtr c = c_;

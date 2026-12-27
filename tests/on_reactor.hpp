@@ -2,6 +2,7 @@
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/db/driver.hpp>
 
 #include <gtest/gtest.h>
@@ -93,6 +94,30 @@ inline Task<std::string> all(IConnection &c, std::string sql, std::vector<Value>
   }
   if ((*r)->error()) s += " error: " + (*r)->error().message();
   co_return s;
+}
+
+/// Reads many rows, and counts how often somebody else in the thread has a turn meanwhile.
+inline Task<int> turns_of_others(IConnection &c, std::string sql, size_t rows) {
+  struct Shared {
+    int turns = 0;
+    bool is_over = false;
+  };
+  const auto s = std::make_shared<Shared>();
+  auto r = co_await c.query(sql, {});
+  EXPECT_TRUE(r) << c.error_message();
+  if (!r) co_return 0;
+  TaskGroup others;
+  others.spawn([](std::shared_ptr<Shared> x) -> Task<Result<void>> {
+    for (; !x->is_over; ++x->turns) co_await sleep(0);
+    co_return Result<void>{};
+  }(s));
+  size_t n = 0;
+  while (co_await (*r)->next() != nullptr) ++n;
+  s->is_over = true;
+  (void)co_await others.join();
+  EXPECT_EQ(n, rows);
+  EXPECT_FALSE((*r)->error());
+  co_return s->turns;
 }
 
 } // namespace dbtest

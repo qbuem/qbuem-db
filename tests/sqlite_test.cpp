@@ -112,6 +112,14 @@ INSTANTIATE_TEST_SUITE_P(Where, Sqlite,
                            return s;
                          });
 
+TEST_P(Sqlite, OthersHaveTheirTurnWhileRowsAreRead) {
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dsn());
+    auto c = co_await pool->acquire();
+    EXPECT_GT(co_await turns_of_others(**c, "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM t WHERE i < 200000) SELECT i, 'some text' FROM t", 200'000), 10);
+  });
+}
+
 TEST_P(Sqlite, Values) {
   loop.run([&]() -> Task<void> {
     auto pool = co_await open(dsn());
