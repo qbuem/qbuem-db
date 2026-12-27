@@ -632,6 +632,33 @@ TEST(SqliteFile, TheLogDoesNotGrowForever) {
   EXPECT_EQ(outside(dir.file(), "SELECT count(*) FROM t"), 500);
 }
 
+/// macOS: whoever writes to the log while another thread calls fsync() for it can stand still for seconds. So nobody does, and
+/// then the log begins again each time that it has been copied. That it stays short tells more surely than a clock.
+TEST(SqliteFile, NobodyWritesWhileTheLogIsCopied) {
+  const Dir dir;
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 8});
+    EXPECT_EQ(co_await code(**co_await pool->acquire(), "CREATE TABLE t(n INT)"), std::error_code{});
+    EXPECT_EQ(co_await code(**co_await pool->acquire(), "INSERT INTO t VALUES (0)"), std::error_code{});
+    std::vector<Task<void>> all_of_them;
+    for (int i = 0; i < 8; ++i) {
+      all_of_them.push_back([](IConnectionPool &p) -> Task<void> {
+        for (int k = 0; k < 1500; ++k) {
+          auto c = co_await p.acquire();
+          if (const auto e = co_await code(**c, "UPDATE t SET n = n + 1")) ADD_FAILURE() << e.message();
+        }
+      }(*pool));
+      all_of_them.back().start();
+    }
+    for (auto &t : all_of_them) co_await t;
+    EXPECT_EQ(co_await all(**co_await pool->acquire(), "SELECT n FROM t"), "i12000");
+#ifdef __APPLE__
+    EXPECT_LT(std::filesystem::file_size(dir.file("a.db-wal")), 1100 * 4200U);
+#endif
+  });
+}
+
 TEST(SqliteFile, Dsn) {
   const Dir dir;
   Loop loop;

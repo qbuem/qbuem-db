@@ -9,6 +9,9 @@ Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of
   Standing in line, being woken, and giving back a statement need no memory any more.
 - SQLite: if there was no memory to undo a transaction that nobody had ended, the connection stayed in it, and what the next user wrote was a part of it and
   could get lost. `ROLLBACK` is prepared when the connection is opened now, and until it has worked the connection does nothing else.
+- SQLite on macOS: **all writers could stand still for seconds** while another thread moved the log into the database: the kernel stops whoever writes to a file for
+  which `fsync()` is called. They wait for that in line now, which takes about a millisecond. 8 writers at once: 72 000 updates a second, before between 1 600 and 30 000 (M1 Pro).
+  On Linux nothing has changed, because there it is faster to go on.
 - SQLite: a text for which SQLite had no memory was read as an empty one. Now it is an error.
 - Redis: calls could wait for ever if there was no memory for the connection, for a command or for the timer. Now they fail.
 - PostgreSQL, MySQL: closing a connection, or dropping rows, a statement or a transaction, could end the program.

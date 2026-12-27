@@ -132,6 +132,7 @@ struct Database {
   OffloadPool &pool;
   Turn turn;
   std::atomic<bool> is_checkpointing{false};
+  int pages_copied = 0; ///< Of the log. Only for whoever has the turn.
   sqlite3 *checkpointer = nullptr; ///< Of whoever has set is_checkpointing.
 };
 using DatabasePtr = std::shared_ptr<Database>;
@@ -141,8 +142,19 @@ constexpr int kCheckpointPages = 1000;
 /// If that cannot keep up, by the writer.
 constexpr int kMostPages = 8 * kCheckpointPages;
 
-void checkpoint(const DatabasePtr &d) {
-  if (d->is_checkpointing.exchange(true, std::memory_order_acquire)) return;
+/// macOS: while one thread calls fsync() for a file and another writes to it, both can stand still for seconds. So nobody writes
+/// meanwhile, which takes a millisecond. On Linux it is better to go on: there fsync() takes longer, and stops nobody.
+#ifdef __APPLE__
+constexpr bool kWritersWait = true;
+#else
+constexpr bool kWritersWait = false;
+#endif
+
+void work(JobPtr job) noexcept;
+
+/// With kWritersWait whoever calls it gives it the turn to write, unless it returns false.
+bool checkpoint(const DatabasePtr &d) noexcept {
+  if (d->is_checkpointing.exchange(true, std::memory_order_acquire)) return false;
   in_other(d->pool, [d] {
     if (d->checkpointer == nullptr) {
       const int flags = (d->settings.flags & ~SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI;
@@ -151,7 +163,10 @@ void checkpoint(const DatabasePtr &d) {
     }
     (void)sqlite3_wal_checkpoint_v2(d->checkpointer, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
     d->is_checkpointing.store(false, std::memory_order_release);
+    if constexpr (kWritersWait)
+      if (JobPtr next = d->turn.leave(); next != nullptr) work(std::move(next));
   });
+  return true;
 }
 
 // ─── A connection ────────────────────────────────────────────────────────────
@@ -411,7 +426,17 @@ bool Turn::remove(const Job &job) noexcept {
 JobPtr Session::pass_turn() noexcept {
   if (!has_turn || is_writing()) return nullptr;
   has_turn = false;
-  if (std::exchange(log_pages, 0) >= kCheckpointPages) checkpoint(database);
+  const int pages = std::exchange(log_pages, 0);
+  if constexpr (kWritersWait) {
+    // As long as somebody reads, the log goes on where it is. Then not after each commit.
+    if (pages != 0 && pages < database->pages_copied) database->pages_copied = 0;
+    if (pages - database->pages_copied >= kCheckpointPages) {
+      database->pages_copied = pages;
+      if (checkpoint(database)) return nullptr;
+    }
+  } else if (pages >= kCheckpointPages) {
+    (void)checkpoint(database);
+  }
   return database->turn.leave();
 }
 
@@ -440,7 +465,7 @@ void work(JobPtr job) noexcept {
       }
       s.is_cancelled = nullptr;
       s.may_sleep = false;
-      if (s.log_pages >= kMostPages) {
+      if (!kWritersWait && s.log_pages >= kMostPages) {
         s.log_pages = 0;
         s.stop_at = kNever;
         (void)sqlite3_wal_checkpoint_v2(s.db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
