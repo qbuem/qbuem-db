@@ -1,7 +1,8 @@
 // Hours of work with every server at the same time, whose connections are cut all the while. Not a test of ctest:
 //
-//     eval "$(tool/servers.sh start)"; build/tests/qbuem_db_soak SECONDS
+//     eval "$(tool/servers.sh start)"; build/tests/qbuem_db_soak SECONDS [FAILURES]
 //
+// With FAILURES some allocation fails about so many times a second, in any thread, of the drivers as well as of this program.
 // Money goes from account to account: the sum has to stay the same, and what was said to be done has to be there. Once a
 // minute it prints how much memory, how many files and how many operations there are. It ends with 1 if something was wrong,
 // or if there is more memory or there are more files in the last quarter than there were in the second one.
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -32,6 +34,38 @@
 #else
 #include <malloc.h>
 #endif
+
+namespace {
+std::atomic<long> g_until_one_fails{-1}; // allocations. Negative: none
+std::atomic<long> g_have_failed{0};
+
+void *take(std::size_t n, std::size_t alignment) {
+  if (g_until_one_fails.load(std::memory_order_relaxed) >= 0 && g_until_one_fails.fetch_sub(1, std::memory_order_relaxed) == 0) {
+    ++g_have_failed;
+    throw std::bad_alloc();
+  }
+  if (n == 0) n = 1;
+  void *p = alignment <= alignof(std::max_align_t) ? std::malloc(n) : std::aligned_alloc(alignment, (n + alignment - 1) / alignment * alignment);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+} // namespace
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete" // where it sees only one of the two
+#endif
+void *operator new(std::size_t n) { return take(n, 1); }
+void *operator new[](std::size_t n) { return take(n, 1); }
+void *operator new(std::size_t n, std::align_val_t a) { return take(n, static_cast<std::size_t>(a)); }
+void *operator new[](std::size_t n, std::align_val_t a) { return take(n, static_cast<std::size_t>(a)); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete[](void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t /*n*/) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t /*n*/) noexcept { std::free(p); }
+void operator delete(void *p, std::align_val_t /*a*/) noexcept { std::free(p); }
+void operator delete[](void *p, std::align_val_t /*a*/) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t /*n*/, std::align_val_t /*a*/) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t /*n*/, std::align_val_t /*a*/) noexcept { std::free(p); }
 
 using namespace qbuem;
 using namespace qbuem::db;
@@ -98,10 +132,23 @@ Task<bool> set_up(Bank &b) {
   co_return true;
 }
 
+/// Again and again until the end. What throws is a request that has failed.
+template <typename F>
+Task<void> again(F f, Count &count) {
+  while (!g_over) {
+    try {
+      co_await f();
+    } catch (const std::bad_alloc &) {
+      ++count.failed;
+    } catch (const std::system_error &) {
+      ++count.failed;
+    }
+  }
+  --g_running;
+}
+
 /// One customer: transfers, looks, half-read results, statements that are given up.
-Task<void> customer(Bank &b, int who) {
-  std::minstd_rand random(static_cast<unsigned>(who) * 7919U + 1);
-  int64_t n = 0;
+Task<void> customer(Bank &b, int who, std::minstd_rand &random, int64_t &n) {
   while (!g_over) {
     ++n;
     auto c = co_await b.pool->acquire();
@@ -151,12 +198,10 @@ Task<void> customer(Bank &b, int who) {
     c->reset();
     co_await sleep(1 + static_cast<int>(random() % 4));
   }
-  --g_running;
 }
 /// Cuts one connection after the other, and throws away what has been done.
-Task<void> trouble(Bank &b) {
-  std::minstd_rand random(1);
-  for (int round = 0; !g_over; ++round) {
+Task<void> trouble(Bank &b, int &round) {
+  for (; !g_over; ++round) {
     co_await sleep(200);
     auto c = co_await b.pool->acquire();
     if (!c) continue;
@@ -167,14 +212,11 @@ Task<void> trouble(Bank &b) {
       if (co_await run(**c, is_pg ? "SELECT pg_terminate_backend(" + std::to_string(id) + ")::text" : "KILL " + std::to_string(id))) ++b.count.killed;
     }
   }
-  --g_running;
 }
 
 /// All coroutines of a thread share a client.
-Task<void> counters(redis::RedisClient &r, Count &count, int who) {
+Task<void> counters(redis::RedisClient &r, Count &count, int who, int64_t &least) {
   const std::string key = "soak:" + std::to_string(who);
-  (void)co_await r.del(key);
-  int64_t least = 0;
   while (!g_over) {
     const std::string text(static_cast<size_t>(1) << (static_cast<unsigned>(least) % 16U), 'x');
     auto n = r.incr(key);
@@ -196,7 +238,6 @@ Task<void> counters(redis::RedisClient &r, Count &count, int who) {
     else ++count.failed;
     co_await sleep(1);
   }
-  --g_running;
 }
 Task<void> listener(std::string dsn, Count &count) {
   std::unique_ptr<redis::RedisSubscriber> sub;
@@ -212,17 +253,22 @@ Task<void> listener(std::string dsn, Count &count) {
     if (m->channel != "soak:m" || m->payload != "a message") ++count.wrong;
     else ++count.done;
   }
-  --g_running;
 }
 Task<void> redis_trouble(redis::RedisClient &r, std::string dsn, Count &count) {
-  for (int round = 0; !g_over || g_running > 1; ++round) {
+  for (int round = 0; !g_over; ++round) {
     co_await sleep(20);
-    (void)co_await r.publish("soak:m", "a message"); // also wakes the listener, for the end
+    (void)co_await r.publish("soak:m", "a message");
     if (round % 25 != 0) continue;
     auto other = co_await redis::RedisClient::connect(dsn);
     if (other && co_await (*other)->call<redis::RedisValue>("CLIENT", "KILL", "TYPE", round % 50 == 0 ? "normal" : "pubsub")) ++count.killed;
   }
-  --g_running;
+}
+/// For the end: the listener waits for something to be said.
+Task<void> wake_the_listener(redis::RedisClient &r) {
+  while (g_running > 0) {
+    co_await sleep(20);
+    (void)co_await r.publish("soak:m", "a message");
+  }
 }
 
 size_t heap() {
@@ -273,16 +319,37 @@ int main(int argc, char **argv) {
   if (bad) std::_Exit(2);
   constexpr int kCustomers = 8;
   g_running = static_cast<int>(banks.size()) * (kCustomers + 1) + (redis_dsn.empty() ? 0 : 6);
+  std::atomic<bool> has_begun{false};
   d.post([&] {
     for (auto &b : banks) {
-      for (int i = 0; i < kCustomers; ++i) d.spawn(customer(*b, i));
-      d.spawn(trouble(*b));
+      for (int i = 0; i < kCustomers; ++i)
+        d.spawn(again([&bank = *b, i, random = std::minstd_rand(static_cast<unsigned>(i) * 7919U + 1), n = int64_t{0}]() mutable { return customer(bank, i, random, n); }, b->count));
+      d.spawn(again([&bank = *b, round = 0]() mutable { return trouble(bank, round); }, b->count));
     }
-    if (redis_dsn.empty()) return;
-    client = std::make_unique<redis::RedisClient>(redis::RedisConfig::from(redis_dsn).value());
-    for (int i = 0; i < 4; ++i) d.spawn(counters(*client, redis, i));
-    d.spawn(listener(redis_dsn, redis));
-    d.spawn(redis_trouble(*client, redis_dsn, redis));
+    if (!redis_dsn.empty()) {
+      client = std::make_unique<redis::RedisClient>(redis::RedisConfig::from(redis_dsn).value());
+      d.spawn([](redis::RedisClient &r, Count &count, Dispatcher &there) -> Task<void> {
+        for (int i = 0; i < 4; ++i) {
+          (void)co_await r.del("soak:" + std::to_string(i));
+          there.spawn(again([&r, &count, i, least = int64_t{0}]() mutable { return counters(r, count, i, least); }, count));
+        }
+      }(*client, redis, d));
+      d.spawn(again([&] { return listener(redis_dsn, redis); }, redis));
+      d.spawn(again([&] { return redis_trouble(*client, redis_dsn, redis); }, redis));
+    }
+    has_begun = true;
+  });
+  while (!has_begun) std::this_thread::sleep_for(10ms);
+  std::this_thread::sleep_for(500ms);
+  set_unhandled_exception_handler([](const std::exception_ptr & /*e*/) {});
+  const int failures = argc > 2 ? std::atoi(argv[2]) : 0;
+  std::thread failing([failures] {
+    std::minstd_rand random(static_cast<unsigned>(getpid()));
+    while (failures > 0 && !g_over) {
+      std::this_thread::sleep_for(std::chrono::microseconds(1 + random() % (2'000'000U / static_cast<unsigned>(failures))));
+      g_until_one_fails = static_cast<long>(random() % 50);
+    }
+    g_until_one_fails = -1;
   });
 
   struct Look {
@@ -296,8 +363,8 @@ int main(int argc, char **argv) {
   while (Clock::now() - start < length) {
     std::this_thread::sleep_for(step);
     looks.push_back({heap(), files()});
-    std::printf("%6lld s  heap %.2f MB  files %d ", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count()),
-                static_cast<double>(looks.back().heap) / 1e6, looks.back().files);
+    std::printf("%6lld s  heap %.2f MB  files %d  no memory %ld ", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count()),
+                static_cast<double>(looks.back().heap) / 1e6, looks.back().files, g_have_failed.load());
     const auto show = [&](const char *name, Count &c, long &old) {
       const long now = c.done;
       std::printf(" | %s %ld failed %ld cut %ld", name, now, c.failed.load(), c.killed.load());
@@ -313,6 +380,8 @@ int main(int argc, char **argv) {
     std::fflush(stdout);
   }
   g_over = true;
+  failing.join();
+  if (client != nullptr) d.spawn(wake_the_listener(*client));
   for (const auto end = Clock::now() + 60s; g_running > 0;) {
     std::this_thread::sleep_for(10ms);
     if (Clock::now() < end) continue;
