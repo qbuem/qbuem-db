@@ -1188,6 +1188,8 @@ Task<Result<SessionPtr>> open(const Settings &settings) {
   if (tls != Tls::Disabled) {
 #ifdef QBUEM_DB_HAS_TLS
     if ((hello.capabilities & mysql::kSsl) != 0) {
+      // Anybody on the way can add something here, and it would be taken for an answer that came through TLS.
+      if (!s->answer.in.unread().empty()) co_return refused("the server has sent something before TLS that does not belong there");
       capabilities |= mysql::kSsl;
       begin();
       if (const auto e = co_await tell(*s, first)) co_return refused(e.message());

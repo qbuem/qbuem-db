@@ -7,6 +7,8 @@
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/http/fetch.hpp>
 #include <qbuem/net/tcp_listener.hpp>
+#include <qbuem/db/db_error.hpp>
+#include <qbuem/db/mysql_driver.hpp>
 #include <qbuem/db/tls.hpp>
 
 #include <openssl/pem.h>
@@ -511,6 +513,61 @@ TEST_P(Tls, GoesFromReactorToReactor) {
   ::close(pair[1]);
   tls.reset();
   Reactor::set_current(reactor.get());
+}
+
+/// Somebody on the way cannot read what goes through TLS, but can send something before it begins.
+TEST_P(Tls, MySqlBelievesNothingFromBefore) {
+  using namespace std::string_literals;
+  const auto packet = [](uint8_t number, const std::string &payload) {
+    const auto n = static_cast<char>(payload.size());
+    return std::string{n, 0, 0, static_cast<char>(number)} + payload;
+  };
+  const std::string greeting = packet(0, "\x0a" "8.0\0\1\0\0\0" "12345678\0" "\xff\xff\x2d\2\0\xff\1\x15"s + std::string(10, '\0') + "123456789012\0caching_sha2_password\0"s);
+  const std::string welcome = packet(3, "\0\0\0\2\0\0\0"s);
+  for (const bool is_attacked : {false, true}) {
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof(a);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&a), n), 0);
+    ASSERT_EQ(::listen(listener, 1), 0);
+    ::getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
+    std::atomic<bool> has_login{false};
+    std::thread server([&] {
+      const int fd = ::accept(listener, nullptr, nullptr);
+      const std::string first = is_attacked ? greeting + welcome : greeting;
+      (void)!::write(fd, first.data(), first.size());
+      std::array<char, 36> request{}; // for TLS
+      (void)!::recv(fd, request.data(), request.size(), MSG_WAITALL);
+      SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+      const Certificate cert("IP:127.0.0.1", &ca(), 3600);
+      SSL_CTX_use_certificate(ctx, cert.x509);
+      SSL_CTX_use_PrivateKey(ctx, cert.key);
+      SSL *ssl = SSL_new(ctx);
+      SSL_set_fd(ssl, fd);
+      std::array<char, 512> b{};
+      if (SSL_accept(ssl) == 1 && SSL_read(ssl, b.data(), b.size()) > 0) {
+        has_login = true;
+        const std::string no = packet(3, "\xff\x15\x04#28000Access denied"s);
+        (void)SSL_write(ssl, no.data(), static_cast<int>(no.size()));
+        (void)SSL_read(ssl, b.data(), b.size());
+      }
+      ERR_clear_error();
+      SSL_free(ssl);
+      SSL_CTX_free(ctx);
+      ::close(fd);
+    });
+    run([&]() -> Task<void> {
+      const std::string dsn = "mysql://u:p@127.0.0.1:" + std::to_string(ntohs(a.sin_port)) + "/?tls=verify&ca=" + ca_file();
+      auto pool = co_await make_mysql_driver()->pool(dsn, {.min_size = 1, .max_size = 1, .connect_timeout_ms = 3000});
+      EXPECT_FALSE(pool);
+      if (!pool) EXPECT_EQ(pool.error(), is_attacked ? DbError::ConnectionFailed : DbError::AuthenticationFailed) << last_connect_error();
+    }());
+    server.join();
+    ::close(listener);
+    EXPECT_EQ(has_login, !is_attacked);
+  }
 }
 
 TEST(TlsThreads, ShareAContext) {

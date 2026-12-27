@@ -21,7 +21,7 @@
  * | Parameter               | Value                                                                      |
  * |-------------------------|----------------------------------------------------------------------------|
  * | `host`, `port`, `user`, `password`, `dbname` | In place of those before the `?`. A host that begins with `/` is the directory of a Unix socket. |
- * | `sslmode`               | `disable`, `allow`, `prefer`: if the server can; `require`: encrypted, but it may be anyone; `verify-full`: with the certificate and its name checked. Default: `prefer`, and `allow` on this machine. |
+ * | `sslmode`               | `disable`, `allow`, `prefer`: if the server can; `require`: encrypted, but it may be anyone, who can then ask for the password; `verify-full`: with the certificate and its name checked. Default: `prefer`, and `allow` on this machine. |
  * | `sslrootcert`           | File with the CA for `verify-full`, in place of those of the system.       |
  * | `sslcert`, `sslkey`     | Files with a certificate of the client and its key.                        |
  * | `target_session_attrs`  | Which of the hosts will do: `any`, `read-write`, `read-only`, `primary`, `standby`. |

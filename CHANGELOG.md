@@ -4,6 +4,8 @@
 
 Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of every driver was made to fail once.
 
+- **Security**: MySQL: what somebody on the way had added to the greeting of the server, before TLS begins, was taken for an answer that had come through TLS: also with
+  `tls=verify`, "you are logged in" could be forged that way. Now such a connection is refused. PostgreSQL and Redis never had this.
 - Fixed: `drain()` of a pool for SQLite returned before the file was closed. Who then put another file in its place could lose the log of the new one, or got "disk I/O error". Now it waits for that.
 - An answer that was to come within a time could be waited for without any limit if there was no memory for the timer. Now that is an error.
 - SQLite: a statement in a thread that ran out of memory left its coroutine asleep for ever, and nobody else could write.
