@@ -190,12 +190,15 @@ Task<Result<WirePtr>> open(const RedisConfig &config) {
   }
   put_command(hello, "PING"); // is it Redis, and does it want a password?
   if (const auto r = co_await w->send_all(hello); !r) co_return refused(DbError::ConnectionFailed, r.error().message());
+  size_t left = size_t{64} * 1024; // whoever it is that answers: until it has, it gets no more of our memory than that
   while (missing != 0) {
     const auto room = w->room();
     Result<size_t> n;
     if (w->other != nullptr) n = co_await w->other->read(std::as_writable_bytes(room));
     else n = co_await w->tcp.read(std::as_writable_bytes(room));
     if (!n || *n == 0) co_return refused(DbError::ConnectionFailed, n ? "the server has closed the connection" : n.error().message());
+    if (*n > left) co_return refused(DbError::ConnectionFailed, "this is not a Redis server");
+    left -= *n;
     std::string_view data = w->took(room, *n);
     while (true) {
       const auto got = w->parser.parse(data);

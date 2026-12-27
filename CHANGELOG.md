@@ -6,8 +6,8 @@ Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of
 
 - **Security**: MySQL: what somebody on the way had added to the greeting of the server, before TLS begins, was taken for an answer that had come through TLS: also with
   `tls=verify`, "you are logged in" could be forged that way. Now such a connection is refused. PostgreSQL and Redis never had this.
-- **Security**: PostgreSQL, MySQL: whoever answered in place of the server could have us keep gigabytes before we had logged in (6 GB in 2 s). No message may be longer
-  than 64 KB until then. MySQL: afterwards none may be longer than 1 GB, which is the most that the server can be set to.
+- **Security**: whoever answered in place of the server could have us keep gigabytes before we had logged in (PostgreSQL, MySQL: 6 GB in 2 s; Redis: a string of
+  512 MB). No message may be longer than 64 KB until then; Redis: all of them together. MySQL: afterwards none may be longer than 1 GB, which is the most that the server can be set to.
 - Fixed: PostgreSQL, MySQL, SQLite in memory: while a large result was read, and the rows came faster than the reader took them, **nothing else in the thread had a turn**, also no timer: 0.7 s
   for 1.5 million rows, and `connect_timeout_ms` could be exceeded without limit. Now the others have a turn every 100 us.
 - Fixed: `drain()` of a pool for SQLite returned before the file was closed. Who then put another file in its place could lose the log of the new one, or got "disk I/O error". Now it waits for that.
