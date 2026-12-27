@@ -131,6 +131,7 @@ struct Database {
   const Settings settings;
   OffloadPool &pool;
   Turn turn;
+  std::atomic<size_t> sessions{0}; ///< That have the file open, or will. The one of `checkpointer` is not among them.
   std::atomic<bool> is_checkpointing{false};
   int pages_copied = 0; ///< Of the log. Only for whoever has the turn.
   sqlite3 *checkpointer = nullptr; ///< Of whoever has set is_checkpointing.
@@ -212,7 +213,9 @@ constexpr uint8_t kSlowTimes = 32;
  * from here, such as the end of its transaction, is a chore for the end of the job.
  */
 struct Session : std::enable_shared_from_this<Session> {
-  explicit Session(DatabasePtr d) : database(std::move(d)), statements(database->settings.statement_cache) {}
+  explicit Session(DatabasePtr d) : database(std::move(d)), statements(database->settings.statement_cache) {
+    database->sessions.fetch_add(1, std::memory_order_relaxed); // last: nothing throws after it
+  }
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
   ~Session();
@@ -594,10 +597,14 @@ private:
 Session::~Session() {
   statements.clear();
   (void)sqlite3_finalize(undo);
-  if (db == nullptr) return;
+  if (db == nullptr) {
+    database->sessions.fetch_sub(1, std::memory_order_release);
+    return;
+  }
   // The last connection copies the log into the database when it is closed.
   in_worker(database->pool, [d = database, handle = db, turn = has_turn] {
     (void)sqlite3_close_v2(handle);
+    d->sessions.fetch_sub(1, std::memory_order_release);
     if (!turn) return;
     if (JobPtr next = d->turn.leave(); next != nullptr) in_other(d->pool, [next] { work(next); });
   });
@@ -1562,6 +1569,36 @@ Result<Settings> Settings::parse(std::string_view dsn, const PoolConfig &config)
   return s;
 }
 
+/// Other threads close the file. This one knows when they have done it.
+class SqPool final : public IConnectionPool {
+public:
+  SqPool(DatabasePtr d, PoolConfig config) : database_(std::move(d)), pool_([f = std::make_shared<Factory>(database_)] { return connect(f); }, config) {}
+  Step<Result<std::unique_ptr<IConnection>>> acquire() override { return pool_.acquire(); }
+  [[nodiscard]] size_t active_count() const noexcept override { return pool_.active_count(); }
+  [[nodiscard]] size_t idle_count() const noexcept override { return pool_.idle_count(); }
+  [[nodiscard]] size_t max_size() const noexcept override { return pool_.max_size(); }
+  void return_connection(std::unique_ptr<IConnection> c) noexcept override { pool_.return_connection(std::move(c)); }
+  Task<Result<void>> warmup() { return pool_.warmup(); }
+
+  Task<void> drain() override {
+    co_await pool_.drain();
+    const DatabasePtr d = database_;
+    if (d->settings.is_memory) co_return;
+    while (d->sessions.load(std::memory_order_acquire) > pool_.active_count()) co_await sleep(1);
+    if (pool_.active_count() != 0) co_return; // somebody still uses it
+    while (d->is_checkpointing.exchange(true, std::memory_order_acquire)) co_await sleep(1);
+    in_other(d->pool, [d] {
+      (void)sqlite3_close_v2(std::exchange(d->checkpointer, nullptr)); // nothing if there is none
+      d->is_checkpointing.store(false, std::memory_order_release);
+    });
+    while (d->is_checkpointing.load(std::memory_order_acquire)) co_await sleep(1);
+  }
+
+private:
+  DatabasePtr database_;
+  ConnectionPool pool_;
+};
+
 class SqDriver final : public IDBDriver {
 public:
   explicit SqDriver(OffloadPool &p) : pool_(p) {}
@@ -1573,9 +1610,8 @@ public:
     auto settings = Settings::parse(dsn, config);
     if (!settings) return R(std::unexpected(settings.error()));
     if (settings->is_memory) config.min_size = config.max_size = 1;
-    auto pool = std::make_unique<ConnectionPool>(
-        [f = std::make_shared<Factory>(std::make_shared<Database>(std::move(*settings), pool_))] { return connect(f); }, config);
-    return [](std::unique_ptr<ConnectionPool> p) -> Task<R> {
+    auto pool = std::make_unique<SqPool>(std::make_shared<Database>(std::move(*settings), pool_), config);
+    return [](std::unique_ptr<SqPool> p) -> Task<R> {
       if (auto r = co_await p->warmup(); !r) co_return std::unexpected(r.error());
       co_return std::move(p);
     }(std::move(pool));

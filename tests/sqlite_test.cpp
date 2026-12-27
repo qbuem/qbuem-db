@@ -632,6 +632,38 @@ TEST(SqliteFile, TheLogDoesNotGrowForever) {
   EXPECT_EQ(outside(dir.file(), "SELECT count(*) FROM t"), 500);
 }
 
+/// Whoever puts another file in its place, such as a backup, has to know when nobody uses the old one any more: SQLite
+/// deletes the log by its name when it closes the last connection, and that would be the log of the new file.
+TEST(SqliteFile, IsClosedWhenThePoolIsDrained) {
+  const Dir dir;
+  Loop loop{2};
+  loop.run([&]() -> Task<void> {
+    for (int i = 0; i < 100; ++i) {
+      auto pool = co_await open(dir.dsn(), {.min_size = 4});
+      if (!pool) co_return void(ADD_FAILURE() << "not opened");
+      {
+        auto c = co_await pool->acquire();
+        if (!c) co_return void(ADD_FAILURE() << "not opened");
+        EXPECT_FALSE(co_await code(**c, "CREATE TABLE t(a INT)")) << i;
+        EXPECT_FALSE(co_await code(**c, "INSERT INTO t VALUES (?)", {int64_t{i}})) << i;
+        if (i % 10 == 0) { // enough for the connection that copies the log
+          EXPECT_FALSE(co_await code(**c, "INSERT INTO t WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT randomblob(4000) FROM n"));
+        }
+        co_await pool->drain(); // does not wait for the one that is in use
+        EXPECT_FALSE(co_await code(**c, "SELECT * FROM t"));
+      }
+      co_await pool->drain();
+      EXPECT_FALSE(std::filesystem::exists(dir.file() + "-wal")) << i;
+      EXPECT_FALSE(std::filesystem::exists(dir.file() + "-shm")) << i;
+      EXPECT_FALSE(co_await pool->acquire());
+      std::filesystem::remove(dir.file());
+    }
+    auto memory = co_await open("sqlite://:memory:");
+    if (!memory) co_return void(ADD_FAILURE() << "not opened");
+    co_await memory->drain();
+  }, 120s);
+}
+
 /// macOS: whoever writes to the log while another thread calls fsync() for it can stand still for seconds. So nobody does, and
 /// then the log begins again each time that it has been copied. That it stays short tells more surely than a clock.
 TEST(SqliteFile, NobodyWritesWhileTheLogIsCopied) {

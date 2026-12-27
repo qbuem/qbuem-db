@@ -59,7 +59,7 @@ class Orm : public testing::TestWithParam<Server> {
 protected:
   void SetUp() override {
     if (GetParam().variable != nullptr) dsn = server(GetParam().variable);
-    else dsn = "sqlite://" + (std::filesystem::temp_directory_path() / ("qbuem-orm-" + std::to_string(getpid()) + ".db")).string();
+    else dsn = "sqlite://" + (std::filesystem::temp_directory_path() / ("qbuem-orm-" + std::to_string(getpid()) + "-" + std::to_string(++files) + ".db")).string();
   }
   void TearDown() override {
     if (GetParam().variable != nullptr) return;
@@ -72,6 +72,7 @@ protected:
     EXPECT_TRUE(r) << last_connect_error();
     co_return r ? std::move(*r) : nullptr;
   }
+  static inline int files = 0; // each test has one of its own: the one before may not be closed yet
   std::string dsn;
   Loop loop{2};
 };

@@ -209,7 +209,8 @@ protected:
     return s;
   }
 
-  std::string file = (std::filesystem::temp_directory_path() / ("qbuem-no-memory-" + std::to_string(getpid()) + ".db")).string();
+  static inline int files = 0; // each test has one of its own: the one before may not be closed yet
+  std::string file = (std::filesystem::temp_directory_path() / ("qbuem-no-memory-" + std::to_string(getpid()) + "-" + std::to_string(++files) + ".db")).string();
   std::string dsn;
   Loop loop;
   std::unique_ptr<IConnectionPool> pool;
