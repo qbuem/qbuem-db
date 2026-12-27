@@ -562,7 +562,7 @@ TEST_P(Tls, MySqlBelievesNothingFromBefore) {
       const std::string dsn = "mysql://u:p@127.0.0.1:" + std::to_string(ntohs(a.sin_port)) + "/?tls=verify&ca=" + ca_file();
       auto pool = co_await make_mysql_driver()->pool(dsn, {.min_size = 1, .max_size = 1, .connect_timeout_ms = 3000});
       EXPECT_FALSE(pool);
-      if (!pool) EXPECT_EQ(pool.error(), is_attacked ? DbError::ConnectionFailed : DbError::AuthenticationFailed) << last_connect_error();
+      if (!pool) { EXPECT_EQ(pool.error(), is_attacked ? DbError::ConnectionFailed : DbError::AuthenticationFailed) << last_connect_error(); }
     }());
     server.join();
     ::close(listener);
