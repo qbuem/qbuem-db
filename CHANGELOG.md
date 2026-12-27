@@ -4,6 +4,7 @@
 
 Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of every driver was made to fail once.
 
+- Fixed: `TlsTransport` could not check the certificate of an IPv6 address with a zone, such as `fe80::1%en0`. The tests connect to all servers over IPv6 too.
 - **Security**: MySQL: what somebody on the way had added to the greeting of the server, before TLS begins, was taken for an answer that had come through TLS: also with
   `tls=verify`, "you are logged in" could be forged that way. Now such a connection is refused. PostgreSQL and Redis never had this.
 - **Security**: whoever answered in place of the server could have us keep gigabytes before we had logged in (PostgreSQL, MySQL: 6 GB in 2 s; Redis: a string of
