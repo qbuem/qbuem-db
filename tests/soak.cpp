@@ -413,20 +413,21 @@ int main(int argc, char **argv) {
   thread.join();
   for (const char *end : {"", "-wal", "-shm"}) std::filesystem::remove(file + end);
 
-  // The most of the second quarter against the most of the last one.
+  // The middle of the second quarter against that of the last one: a single look may meet a moment with more.
   const size_t n = looks.size() / 4;
   bool grows = false;
   if (n > 0) {
-    const auto most = [&](size_t from, auto field) {
-      auto m = looks[from].*field;
-      for (size_t i = from; i < from + n; ++i) m = std::max(m, looks[i].*field);
-      return m;
+    const auto middle = [&](size_t from, auto of) {
+      std::vector<std::remove_cvref_t<decltype(looks[from].*of)>> all;
+      for (size_t i = from; i < from + n; ++i) all.push_back(looks[i].*of);
+      std::ranges::nth_element(all, all.begin() + static_cast<std::ptrdiff_t>(n / 2));
+      return all[n / 2];
     };
-    const auto h1 = most(n, &Look::heap);
-    const auto h2 = most(looks.size() - n, &Look::heap);
-    const auto f1 = most(n, &Look::files);
-    const auto f2 = most(looks.size() - n, &Look::files);
-    grows = h2 > h1 + h1 / 4 + 500'000 || f2 > f1 + 8;
+    const auto h1 = middle(n, &Look::heap);
+    const auto h2 = middle(looks.size() - n, &Look::heap);
+    const auto f1 = middle(n, &Look::files);
+    const auto f2 = middle(looks.size() - n, &Look::files);
+    grows = h2 > h1 + 500'000 || f2 > f1 + 8;
     std::printf("heap %.2f -> %.2f MB, files %d -> %d%s\n", static_cast<double>(h1) / 1e6, static_cast<double>(h2) / 1e6, f1, f2, grows ? ": IT GROWS" : "");
   }
   std::printf("wrong %ld\n", mistakes);
