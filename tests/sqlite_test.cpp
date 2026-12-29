@@ -640,6 +640,37 @@ TEST(SqliteFile, TheLogDoesNotGrowForever) {
   EXPECT_EQ(outside(dir.file(), "SELECT count(*) FROM t"), 500);
 }
 
+/// No room in the middle of a transaction: nothing of it may stay, also not what is written after the error by somebody who
+/// has not looked at it. And with room again all goes on.
+TEST(SqliteFile, NoRoomInATransaction) {
+  const Dir dir;
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 1});
+    auto conn = co_await pool->acquire();
+    IConnection &c = **conn;
+    EXPECT_EQ(co_await code(c, "CREATE TABLE t(a INT, b)"), std::error_code{});
+    EXPECT_EQ(co_await code(c, "INSERT INTO t VALUES (0, 'first')"), std::error_code{});
+    (void)co_await all(c, "PRAGMA max_page_count = 50");
+    for (int round = 0; round < 20; ++round) {
+      auto t = co_await c.begin();
+      if (!t) co_return void(ADD_FAILURE() << t.error().message());
+      std::error_code e;
+      for (int i = 0; i < 100 && !e; ++i)
+        if (auto r = co_await (*t)->execute("INSERT INTO t VALUES (1, randomblob(4000))"); !r) e = r.error();
+      EXPECT_TRUE(e) << "it has no room for that";
+      (void)co_await (*t)->execute("INSERT INTO t VALUES (2, 'small')"); // may have room, or the transaction is over
+      if (round % 2 == 0) (void)co_await (*t)->rollback();
+      else t->reset(); // forgotten
+      EXPECT_EQ(co_await all(c, "SELECT count(*) FROM t"), "i1") << round;
+    }
+    (void)co_await all(c, "PRAGMA max_page_count = 100000");
+    EXPECT_EQ(co_await code(c, "INSERT INTO t VALUES (3, randomblob(400000))"), std::error_code{});
+    EXPECT_EQ(co_await all(c, "SELECT count(*) FROM t"), "i2");
+    EXPECT_EQ(co_await all(c, "PRAGMA integrity_check"), "'ok'");
+  });
+}
+
 /// A server with much to do: there is always somebody who reads, though nobody for long. The log can begin again only while
 /// nobody reads from it.
 TEST(SqliteFile, TheLogDoesNotGrowForeverWhileOthersRead) {
