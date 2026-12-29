@@ -640,6 +640,48 @@ TEST(SqliteFile, TheLogDoesNotGrowForever) {
   EXPECT_EQ(outside(dir.file(), "SELECT count(*) FROM t"), 500);
 }
 
+/// A server with much to do: there is always somebody who reads, though nobody for long. The log can begin again only while
+/// nobody reads from it.
+TEST(SqliteFile, TheLogDoesNotGrowForeverWhileOthersRead) {
+  const Dir dir;
+  Loop loop{3};
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 8});
+    {
+      auto conn = co_await pool->acquire();
+      EXPECT_EQ(co_await code(**conn, "CREATE TABLE t(a INTEGER PRIMARY KEY, b)"), std::error_code{});
+      EXPECT_EQ(co_await code(**conn, "INSERT INTO t WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i + 1 FROM n WHERE i < 499) SELECT i, randomblob(3000) FROM n"), std::error_code{});
+    }
+    std::atomic<bool> over{false};
+    std::atomic<int> reads{0};
+    std::vector<Task<void>> readers;
+    for (int i = 0; i < 4; ++i) {
+      readers.push_back([](IConnectionPool &p, std::atomic<bool> &stop, std::atomic<int> &n) -> Task<void> {
+        auto c = co_await p.acquire();
+        while (!stop) {
+          (void)co_await all(**c, "SELECT sum(length(b)) FROM t, (SELECT 1 UNION SELECT 2 UNION SELECT 3)");
+          ++n;
+          co_await sleep(0);
+        }
+      }(*pool, over, reads));
+      readers.back().start();
+    }
+    uint64_t largest = 0;
+    {
+      auto conn = co_await pool->acquire();
+      const std::string b(3000, 'b');
+      for (int i = 0; i < 40000; ++i) {
+        if (const auto e = co_await code(**conn, "INSERT OR REPLACE INTO t VALUES (?, ?)", {i % 500, b})) ADD_FAILURE() << e.message();
+        if (i % 1000 == 0) largest = std::max<uint64_t>(largest, std::filesystem::file_size(dir.file("a.db-wal")));
+      }
+    }
+    over = true;
+    for (auto &t : readers) co_await t;
+    std::printf("  %d reads, the log had %llu KB at most\n", reads.load(), static_cast<unsigned long long>(largest / 1024));
+    EXPECT_LT(largest, 2 * 8000 * 4200U); // written: some 40000 pages
+  }, 120s);
+}
+
 /// Whoever puts another file in its place, such as a backup, has to know when nobody uses the old one any more: SQLite
 /// deletes the log by its name when it closes the last connection, and that would be the log of the new file.
 TEST(SqliteFile, IsClosedWhenThePoolIsDrained) {

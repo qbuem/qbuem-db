@@ -133,15 +133,19 @@ struct Database {
   Turn turn;
   std::atomic<size_t> sessions{0}; ///< That have the file open, or will. The one of `checkpointer` is not among them.
   std::atomic<bool> is_checkpointing{false};
-  int pages_copied = 0; ///< Of the log. Only for whoever has the turn.
+  int pages_copied = 0; ///< Of the log. Only for whoever has the turn, as the next one.
+  int empty_at = 0;     ///< When the log has so many pages it has to begin again.
   sqlite3 *checkpointer = nullptr; ///< Of whoever has set is_checkpointing.
 };
 using DatabasePtr = std::shared_ptr<Database>;
 
 /// A log of so many pages is copied into the database by a connection of its own, so that no commit has to wait for it.
 constexpr int kCheckpointPages = 1000;
-/// If that cannot keep up, by the writer.
+/// The log begins again by itself only when nobody reads from it at that moment. If there is always somebody, or if copying cannot
+/// keep up, it would grow until the disk is full. So when it is as long as this nobody writes until those who read have ended.
 constexpr int kMostPages = 8 * kCheckpointPages;
+/// But not longer than that. If somebody still reads then, it is tried again when the log is half as long again.
+constexpr int kWaitForReadersMs = 100;
 
 /// macOS: while one thread calls fsync() for a file and another writes to it, both can stand still for seconds. So nobody writes
 /// meanwhile, which takes a millisecond. On Linux it is better to go on: there fsync() takes longer, and stops nobody.
@@ -153,18 +157,20 @@ constexpr bool kWritersWait = false;
 
 void work(JobPtr job) noexcept;
 
-/// With kWritersWait whoever calls it gives it the turn to write, unless it returns false.
-bool checkpoint(const DatabasePtr &d) noexcept {
+enum class Copy : uint8_t { Beside, WithTurn, AndEmpty };
+/// Unless it is `Beside` whoever calls it gives it the turn to write, if it returns true.
+bool checkpoint(const DatabasePtr &d, Copy how) noexcept {
   if (d->is_checkpointing.exchange(true, std::memory_order_acquire)) return false;
-  in_other(d->pool, [d] {
+  in_other(d->pool, [d, how] {
     if (d->checkpointer == nullptr) {
       const int flags = (d->settings.flags & ~SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI;
       if (sqlite3_open_v2(d->settings.path.c_str(), &d->checkpointer, flags, nullptr) == SQLITE_OK)
         (void)sqlite3_exec(d->checkpointer, d->settings.synchronous == "off" ? "PRAGMA synchronous=OFF" : "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
+      (void)sqlite3_busy_timeout(d->checkpointer, kWaitForReadersMs);
     }
-    (void)sqlite3_wal_checkpoint_v2(d->checkpointer, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+    (void)sqlite3_wal_checkpoint_v2(d->checkpointer, nullptr, how == Copy::AndEmpty ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
     d->is_checkpointing.store(false, std::memory_order_release);
-    if constexpr (kWritersWait)
+    if (how != Copy::Beside)
       if (JobPtr next = d->turn.leave(); next != nullptr) work(std::move(next));
   });
   return true;
@@ -430,15 +436,23 @@ JobPtr Session::pass_turn() noexcept {
   if (!has_turn || is_writing()) return nullptr;
   has_turn = false;
   const int pages = std::exchange(log_pages, 0);
-  if constexpr (kWritersWait) {
+  Database &d = *database;
+  if (pages != 0 && pages < kMostPages) d.empty_at = kMostPages; // it has begun again
+  if (pages >= kMostPages && pages >= d.empty_at) {
+    if (checkpoint(database, Copy::AndEmpty)) {
+      d.empty_at = pages + pages / 2;
+      d.pages_copied = pages;
+      return nullptr;
+    }
+  } else if constexpr (kWritersWait) {
     // As long as somebody reads, the log goes on where it is. Then not after each commit.
-    if (pages != 0 && pages < database->pages_copied) database->pages_copied = 0;
-    if (pages - database->pages_copied >= kCheckpointPages) {
-      database->pages_copied = pages;
-      if (checkpoint(database)) return nullptr;
+    if (pages != 0 && pages < d.pages_copied) d.pages_copied = 0;
+    if (pages - d.pages_copied >= kCheckpointPages) {
+      d.pages_copied = pages;
+      if (checkpoint(database, Copy::WithTurn)) return nullptr;
     }
   } else if (pages >= kCheckpointPages) {
-    (void)checkpoint(database);
+    (void)checkpoint(database, Copy::Beside);
   }
   return database->turn.leave();
 }
@@ -468,11 +482,6 @@ void work(JobPtr job) noexcept {
       }
       s.is_cancelled = nullptr;
       s.may_sleep = false;
-      if (!kWritersWait && s.log_pages >= kMostPages) {
-        s.log_pages = 0;
-        s.stop_at = kNever;
-        (void)sqlite3_wal_checkpoint_v2(s.db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
-      }
       job->fn = {}; // with the last hold on a statement, maybe
       (void)s.chores_of_job();
       next = s.pass_turn();

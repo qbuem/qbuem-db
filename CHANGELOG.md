@@ -20,6 +20,9 @@ Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of
 - SQLite on macOS: **all writers could stand still for seconds** while another thread moved the log into the database: the kernel stops whoever writes to a file for
   which `fsync()` is called. They wait for that in line now, which takes about a millisecond. 8 writers at once: 72 000 updates a second, before between 1 600 and 30 000 (M1 Pro).
   On Linux nothing has changed, because there it is faster to go on.
+- SQLite: **the log could grow until the disk was full** if at each moment somebody was reading, though nobody for long: SQLite begins the log again only while nobody
+  reads from it. With 4 readers it had 159 MB after 40 000 writes and 591 MB after 150 000. Now, when it is longer than 8000 pages, nobody writes until those who read have ended,
+  for up to 100 ms: 46 MB at most after 40 000 writes (M1 Pro). A reader that goes on for longer still lets it grow.
 - SQLite: a text for which SQLite had no memory was read as an empty one. Now it is an error.
 - Redis: calls could wait for ever if there was no memory for the connection, for a command or for the timer. Now they fail.
 - PostgreSQL, MySQL: closing a connection, or dropping rows, a statement or a transaction, could end the program.
