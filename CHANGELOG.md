@@ -1,6 +1,6 @@
 # Changes
 
-## 3.1.0 (not released)
+## 3.1.0
 
 Needs qbuem-stack 4.2. What happens when there is no memory: every allocation of every driver was made to fail once.
 
