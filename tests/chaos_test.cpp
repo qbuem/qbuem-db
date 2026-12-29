@@ -271,9 +271,10 @@ TEST_P(Chaos, NothingIsLostMixedUpOrForgotten) {
       EXPECT_TRUE(co_await (*c)->query(many));
     }
     {
+      // macOS forgets some resets while data is under way, also between two plain sockets: only the time limit ends that.
       Result<std::unique_ptr<IConnectionPool>> pool = std::unexpected(make_error_code(DbError::ConnectionLost));
       for (int i = 0; i < 50 && !pool; ++i)
-        pool = co_await driver->pool(through, {.min_size = 0, .max_size = 6, .acquire_timeout_ms = 60'000, .query_timeout_ms = 20'000});
+        pool = co_await driver->pool(through, {.min_size = 0, .max_size = 6, .acquire_timeout_ms = 60'000, .query_timeout_ms = 5'000});
       EXPECT_TRUE(pool);
       if (!pool) co_return;
       std::vector<Task<void>> tasks;
