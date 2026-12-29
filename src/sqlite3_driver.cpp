@@ -135,6 +135,7 @@ struct Database {
   std::atomic<bool> is_checkpointing{false};
   int pages_copied = 0; ///< Of the log. Only for whoever has the turn, as the next one.
   int empty_at = 0;     ///< When the log has so many pages it has to begin again.
+  int empty_step = 0;   ///< If that fails, it is tried again after so many more.
   sqlite3 *checkpointer = nullptr; ///< Of whoever has set is_checkpointing.
 };
 using DatabasePtr = std::shared_ptr<Database>;
@@ -144,7 +145,8 @@ constexpr int kCheckpointPages = 1000;
 /// The log begins again by itself only when nobody reads from it at that moment. If there is always somebody, or if copying cannot
 /// keep up, it would grow until the disk is full. So when it is as long as this nobody writes until those who read have ended.
 constexpr int kMostPages = 8 * kCheckpointPages;
-/// But not longer than that. If somebody still reads then, it is tried again when the log is half as long again.
+/// But not longer than that. Several who read in turns can hold it up by chance, so it is tried again after kCheckpointPages, then
+/// after twice as many, and so on: somebody who reads for an hour must not stop the writers again and again.
 constexpr int kWaitForReadersMs = 100;
 
 /// macOS: while one thread calls fsync() for a file and another writes to it, both can stand still for seconds. So nobody writes
@@ -437,10 +439,15 @@ JobPtr Session::pass_turn() noexcept {
   has_turn = false;
   const int pages = std::exchange(log_pages, 0);
   Database &d = *database;
-  if (pages != 0 && pages < kMostPages) d.empty_at = kMostPages; // it has begun again
+  if (pages != 0 && pages < kMostPages) { // it has begun again
+    d.empty_at = kMostPages;
+    d.empty_step = kCheckpointPages;
+  }
   if (pages >= kMostPages && pages >= d.empty_at) {
     if (checkpoint(database, Copy::AndEmpty)) {
-      d.empty_at = pages + pages / 2;
+      d.empty_step = std::clamp(d.empty_step, kCheckpointPages, 1 << 28);
+      d.empty_at = pages + d.empty_step;
+      d.empty_step *= 2;
       d.pages_copied = pages;
       return nullptr;
     }
