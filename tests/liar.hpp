@@ -4,11 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -50,14 +53,24 @@ public:
   }
 
 private:
+  /// For 5 seconds at most. SO_RCVTIMEO begins again after each signal on macOS, so it might never end.
+  static ssize_t hear(int c, std::array<char, 4096> &b) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (true) {
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
+      pollfd p{.fd = c, .events = POLLIN, .revents = 0};
+      const int r = ::poll(&p, 1, static_cast<int>(std::max<int64_t>(left, 0)));
+      if (r > 0) return ::recv(c, b.data(), b.size(), 0);
+      if (r == 0 || errno != EINTR) return -1;
+    }
+  }
   void serve() {
     while (true) {
       const int c = ::accept(listener_, nullptr, nullptr);
       if (c < 0) return;
       const timeval limit{.tv_sec = 5, .tv_usec = 0};
-      ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
       std::array<char, 4096> b{};
-      if (listens_ && ::recv(c, b.data(), b.size(), 0) <= 0) {
+      if (listens_ && hear(c, b) <= 0) {
         ::close(c);
         continue;
       }
@@ -78,7 +91,7 @@ private:
         (void)!::send(c, a.data(), half, kFlags);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
         (void)!::send(c, a.data() + half, a.size() - half, kFlags);
-        const ssize_t n = ::recv(c, b.data(), b.size(), 0);
+        const ssize_t n = hear(c, b);
         if (n <= 0) break;
         const std::scoped_lock lock(mutex_);
         heard_.append(b.data(), static_cast<size_t>(n));
