@@ -208,7 +208,7 @@ public:
     SSL_set_bio(ssl, bio, bio);
     SSL_set_connect_state(ssl);
     const bool address = SocketAddr::from_ipv4(host.c_str(), 0) || SocketAddr::from_ipv6(host.c_str(), 0);
-    const bool ok = address ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str()) == 1
+    const bool ok = address ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.substr(0, host.find('%')).c_str()) == 1 // without the zone of fe80::1%en0
                             : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host.c_str(), host.size()) == 1 && SSL_set_tlsext_host_name(ssl, host.c_str()) == 1;
     if (!ok) return std::unexpected(TlsContext::last_error());
     X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(ssl), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);

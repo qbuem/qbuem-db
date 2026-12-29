@@ -3,7 +3,9 @@
 
 #include <qbuem/db/mysql_driver.hpp>
 #include <qbuem/db/postgresql_driver.hpp>
+#include <qbuem/db/redis_client.hpp>
 #include <qbuem/db/transaction.hpp>
+#include <qbuem/net/tcp_listener.hpp>
 
 #include <netdb.h>
 #include <netinet/in.h>
@@ -25,16 +27,15 @@ namespace {
 /// Each connection may move `budget` bytes, more or less, before both of its ends are closed.
 class Proxy {
 public:
-  Proxy(std::string host, std::string service, size_t budget) : host_(std::move(host)), port_(std::move(service)), budget_(budget) {
-    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t n = sizeof a;
+  Proxy(std::string host, std::string service, size_t budget, bool six = false) : host_(std::move(host)), port_(std::move(service)), budget_(budget) {
+    listener_ = ::socket(six ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    sockaddr_storage a{};
+    socklen_t n = 0;
+    (void)(six ? SocketAddr::from_ipv6("::1", 0) : SocketAddr::from_ipv4("127.0.0.1", 0))->to_sockaddr(a, n);
     EXPECT_EQ(::bind(listener_, reinterpret_cast<sockaddr *>(&a), n), 0);
     EXPECT_EQ(::listen(listener_, 64), 0);
     ::getsockname(listener_, reinterpret_cast<sockaddr *>(&a), &n);
-    port = ntohs(a.sin_port);
+    port = SocketAddr::from_sockaddr(a).port();
     acceptor_ = std::thread([this] { accept(); });
   }
   Proxy(const Proxy &) = delete;
@@ -143,7 +144,8 @@ Task<void> work(IConnectionPool &pool, int id, int rounds, Tally &t) {
       const std::string text = std::to_string(id) + ":" + std::to_string(i) + std::string(rng() % 10 == 0 ? rng() % 60'000 : rng() % 100, 'x');
       const Value p[] = {text};
       auto r = co_await c.query("SELECT REPLACE($1, '~', '~')", p);
-      const IRow *row = r ? co_await (*r)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (r) row = co_await (*r)->next();
       if (row != nullptr) {
         EXPECT_EQ(row->get(uint16_t{0}).get<std::string_view>(), text);
       }
@@ -199,6 +201,52 @@ Task<void> work(IConnectionPool &pool, int id, int rounds, Tally &t) {
   }
 }
 
+/// The same server, through something at ::1 that passes all on.
+struct AtIpv6 {
+  explicit AtIpv6(const std::string &dsn)
+      : at(dsn.find('@') + 1), colon(dsn.find(':', at)), slash(std::min(dsn.find('/', colon), dsn.size())),
+        proxy(dsn.substr(at, colon - at), dsn.substr(colon + 1, slash - colon - 1), size_t{1} << 40U, true),
+        dsn(dsn.substr(0, at) + "[::1]:" + std::to_string(proxy.port) + dsn.substr(slash)) {}
+  size_t at, colon, slash;
+  Proxy proxy;
+  std::string dsn;
+};
+bool has_ipv6() { return TcpListener::bind(*SocketAddr::from_ipv6("::1", 0)).has_value(); }
+
+TEST_P(Chaos, OverIpv6) {
+  if (!has_ipv6()) GTEST_SKIP() << "no IPv6 here";
+  const AtIpv6 there(server((std::string("QBUEM_TEST_") + GetParam()).c_str()));
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    const auto driver = there.dsn.starts_with("postgres") ? make_postgresql_driver() : make_mysql_driver();
+    auto pool = co_await driver->pool(there.dsn);
+    EXPECT_TRUE(pool) << (pool ? "" : pool.error().message());
+    if (!pool) co_return;
+    auto c = co_await (*pool)->acquire();
+    EXPECT_TRUE(c);
+    if (!c) co_return;
+    auto r = co_await (*c)->query("SELECT 42");
+    EXPECT_TRUE(r);
+    if (!r) co_return;
+    const IRow *row = co_await (*r)->next();
+    EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<int64_t>() == 42);
+  });
+}
+TEST(Ipv6, Redis) {
+  if (!has_ipv6()) GTEST_SKIP() << "no IPv6 here";
+  const AtIpv6 there(server("QBUEM_TEST_REDIS"));
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto c = co_await redis::RedisClient::connect(there.dsn);
+    EXPECT_TRUE(c) << (c ? "" : c.error().message());
+    if (!c) co_return;
+    EXPECT_TRUE(co_await (*c)->set("qbuem-ipv6", "yes"));
+    const auto r = co_await (*c)->get("qbuem-ipv6");
+    EXPECT_TRUE(r && *r == "yes");
+    (void)co_await (*c)->del("qbuem-ipv6");
+  });
+}
+
 TEST_P(Chaos, NothingIsLostMixedUpOrForgotten) {
   const std::string dsn = server((std::string("QBUEM_TEST_") + GetParam()).c_str());
   const size_t at = dsn.find('@') + 1;
@@ -223,9 +271,10 @@ TEST_P(Chaos, NothingIsLostMixedUpOrForgotten) {
       EXPECT_TRUE(co_await (*c)->query(many));
     }
     {
+      // macOS forgets some resets while data is under way, also between two plain sockets: only the time limit ends that.
       Result<std::unique_ptr<IConnectionPool>> pool = std::unexpected(make_error_code(DbError::ConnectionLost));
       for (int i = 0; i < 50 && !pool; ++i)
-        pool = co_await driver->pool(through, {.min_size = 0, .max_size = 6, .acquire_timeout_ms = 60'000, .query_timeout_ms = 20'000});
+        pool = co_await driver->pool(through, {.min_size = 0, .max_size = 6, .acquire_timeout_ms = 60'000, .query_timeout_ms = 5'000});
       EXPECT_TRUE(pool);
       if (!pool) co_return;
       std::vector<Task<void>> tasks;

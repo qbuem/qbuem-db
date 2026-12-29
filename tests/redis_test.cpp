@@ -794,6 +794,23 @@ TEST(RedisFake, GarbageAndGoodbyes) {
   });
 }
 
+/// Before we have logged in nobody may have us keep much, whatever is announced.
+TEST(RedisFake, NotMuchBeforeTheLogin) {
+  std::atomic<int> parts = 0;
+  Fake f([&](int fd, int) {
+    (void)Fake::command(fd);
+    const std::string part(50'000, 'x');
+    if (Fake::say(fd, "$500000000\r\n"))
+      while (parts < 10'000 && Fake::say(fd, part)) ++parts;
+  });
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    RedisClient r(must(RedisConfig::from(f.dsn("?connect_timeout_ms=5000"))));
+    EXPECT_FALSE(co_await r.get("x"));
+  });
+  EXPECT_LT(parts, 2000); // what the kernel holds, and the client tries again
+}
+
 /// A server that always closes right after hello: it must come to an end.
 TEST(RedisFake, NobodyTriesForEver) {
   Fake f([](int fd, int) {

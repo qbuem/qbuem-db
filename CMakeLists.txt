@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(qbuem-db
-    VERSION 3.0.0
+    VERSION 3.1.0
     LANGUAGES CXX
     DESCRIPTION "Database drivers for qbuem-stack that do not block its reactors"
     HOMEPAGE_URL "https://github.com/qbuem/qbuem-db")
@@ -40,7 +40,7 @@ option(QBUEM_DB_BUILD_BENCH "Build the benchmarks"     ${QBUEM_DB_TOP_LEVEL})
 option(QBUEM_DB_INSTALL     "Generate install rules"   ${QBUEM_DB_TOP_LEVEL})
 option(QBUEM_DB_WERROR      "Treat warnings as errors" OFF)
 set(QBUEM_DB_SANITIZE "" CACHE STRING "Sanitizers for everything: asan (with UBSan) | tsan")
-set(QBUEM_DB_STACK_TAG "v4.0.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
+set(QBUEM_DB_STACK_TAG "v4.2.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
 
 if(QBUEM_DB_SANITIZE STREQUAL "asan")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
@@ -56,7 +56,7 @@ endif()
 # Part of the project already, installed, or fetched. -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK=<dir>
 # takes one from the disk.
 if(NOT TARGET qbuem-stack::net AND NOT FETCHCONTENT_SOURCE_DIR_QBUEM_STACK)
-    find_package(qbuem-stack 4 QUIET)
+    find_package(qbuem-stack 4.2 QUIET)
 endif()
 if(NOT TARGET qbuem-stack::net)
     FetchContent_Declare(qbuem_stack

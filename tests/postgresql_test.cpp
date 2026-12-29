@@ -85,7 +85,8 @@ TEST_F(PostgreSql, EveryParameterArrivesAsItIs) {
     for (const double d : {0.1, 1e300, 5e-324, -1.7976931348623157e308, 3.0}) {
       const Value p[] = {d};
       auto r = co_await c.query("SELECT $1::float8", p);
-      const IRow *row = r ? co_await (*r)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (r) row = co_await (*r)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<double>() == d) << d;
     }
     // A text with a zero in it does not exist in PostgreSQL. It must not arrive shortened.
@@ -176,7 +177,8 @@ TEST_F(PostgreSql, ManyRowsAndLargeOnes) {
     const std::string large(40'000'000, 'z');
     const Value p[] = {large};
     auto s = co_await c.query("SELECT $1::text", p);
-    const IRow *row = s ? co_await (*s)->next() : nullptr;
+    const IRow *row = nullptr;
+    if (s) row = co_await (*s)->next();
     EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == large);
   });
 }
@@ -525,12 +527,14 @@ TEST_F(PostgreSql, Tls) {
     const Value p[] = {large};
     for (int i = 0; i < 3; ++i) {
       auto s = co_await c.query("SELECT $1::text", p);
-      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (s) row = co_await (*s)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == large);
     }
     int n = 0;
     auto r = co_await c.query("SELECT generate_series(1,50000)");
-    while (r && co_await (*r)->next()) ++n;
+    if (r)
+      while (co_await (*r)->next()) ++n;
     EXPECT_EQ(n, 50000);
     // Rows that nobody reads may be in the memory of OpenSSL, where the reactor does not see them.
     for (int i = 0; i < 20; ++i) {
@@ -759,6 +763,35 @@ TEST(PgLiar, OldPasswords) {
     });
     EXPECT_TRUE(liar.heard().starts_with(message('p', answer)));
   }
+}
+
+// Nobody knows who that is before the login: it may not cost much memory, nor more time than there is.
+TEST(PgLiar, NeverComesToAnEnd) {
+  using namespace std::string_literals;
+  struct Case {
+    std::string first, again;
+  };
+  std::string many;
+  for (int i = 0; i < 3000; ++i) many += message('S', "a\0b\0"s);
+  const std::vector<Case> cases = {{"E\x3f\xff\xff\xff"s, std::string(65536, 'x')}, {message('R', "\0\0\0\0"s), many}, {{}, many}};
+  for (const Case &c : cases) {
+    Liar liar({c.first}, true, c.again);
+    Loop loop;
+    const auto begun = std::chrono::steady_clock::now();
+    loop.run([&]() -> Task<void> {
+      auto pool = co_await make_postgresql_driver()->pool("postgresql://u:p@127.0.0.1:" + std::to_string(liar.port) + "/d", {.min_size = 1, .max_size = 1, .connect_timeout_ms = 300});
+      EXPECT_FALSE(pool);
+      EXPECT_TRUE(!c.first.starts_with('E') || last_connect_error().contains("closed")) << last_connect_error();
+    });
+    EXPECT_LT(std::chrono::steady_clock::now() - begun, 10s);
+  }
+}
+
+TEST_F(PostgreSql, OthersHaveTheirTurnWhileRowsAreRead) {
+  with_pool({.min_size = 1, .max_size = 1}, [](IConnectionPool &pool) -> Task<void> {
+    auto c = co_await pool.acquire();
+    EXPECT_GT(co_await turns_of_others(**c, "SELECT i, 'text ' || i FROM generate_series(1, 500000) i", 500'000), 20);
+  });
 }
 
 } // namespace

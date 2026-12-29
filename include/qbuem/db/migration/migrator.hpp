@@ -398,8 +398,9 @@ private:
       }
       if (!failure_) {
         const Value values[] = {static_cast<int64_t>(m.version), std::string_view(m.description)};
-        auto r = up ? co_await (*tx)->execute("INSERT INTO __schema_migrations(version, description) VALUES ($1, $2)", values)
-                    : co_await (*tx)->execute("DELETE FROM __schema_migrations WHERE version = $1", std::span(values).first(1));
+        Result<uint64_t> r; // not with ?: and two co_await, of which GCC may run the wrong one
+        if (up) r = co_await (*tx)->execute("INSERT INTO __schema_migrations(version, description) VALUES ($1, $2)", values);
+        else r = co_await (*tx)->execute("DELETE FROM __schema_migrations WHERE version = $1", std::span(values).first(1));
         if (!r) failed(m.version, 0, r.error());
       }
     }

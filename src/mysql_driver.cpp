@@ -102,7 +102,11 @@ struct Session : detail::Link {
   Session &operator=(const Session &) = delete;
   ~Session() {
     owes_begin = false;
-    if (!is_lost && !is_running && answer.is_over()) command('\x01'); // or the server counts it as an accident
+    if (is_lost || is_running || !answer.is_over()) return;
+    try {
+      command('\x01'); // or the server counts it as an accident
+    } catch (const std::bad_alloc &) { // so it does
+    }
   }
 
   size_t at = 0; ///< Where the command begins in `out`, after others that have no answer.
@@ -164,9 +168,7 @@ struct Session : detail::Link {
       mysql::store(out, id);
       (void)mysql::end_packet(out, head);
     }
-    closing.clear();
-    is_beginning = std::exchange(owes_begin, false);
-    if (is_beginning) {
+    if (owes_begin) {
       const size_t head = mysql::begin_packet(out);
       out += "\x03START TRANSACTION";
       (void)mysql::end_packet(out, head);
@@ -177,8 +179,13 @@ struct Session : detail::Link {
     parts = mysql::end_packet(out, at);
     send(prepare);
   }
-  void send(bool prepare = false) {
-    sent = 0;
+  /// Until here nothing has changed: if there was no memory for the command, the next one tells the server what it has to know.
+  void send(bool prepare = false, bool is_again = false) {
+    is_beginning = false;
+    if (!is_again) { // `out` has what begin() puts there
+      closing.clear();
+      is_beginning = std::exchange(owes_begin, false);
+    }
     is_rolling_back = false;
     answer.code = 0;
     if (is_beginning) {
@@ -187,7 +194,7 @@ struct Session : detail::Link {
     } else {
       answer.expect(parts, prepare);
     }
-    (void)flush();
+    begin_to_send();
   }
   void command(char what, std::string_view text = {}) {
     begin();
@@ -221,17 +228,21 @@ Got take(Session &s) {
 std::error_code failure(Session &s, DbError otherwise) { return s.is_lost ? std::error_code(DbError::ConnectionLost) : s.fail(otherwise); }
 
 /// Take what has come of an answer that nobody wants. True if that was all.
-bool skip_answer(Session &s) {
-  while (!s.answer.is_over()) {
-    switch (take(s)) {
-    case Got::Nothing: return false;
-    case Got::Prepared: s.closing.push_back(s.answer.statement); break;
-    case Got::Ok: s.succeed(); break;
-    case Got::Error:
-    case Got::Garbage: (void)failure(s, DbError::QueryFailed); break;
-    default: break;
+bool skip_answer(Session &s) noexcept {
+  try {
+    while (!s.answer.is_over()) {
+      switch (take(s)) {
+      case Got::Nothing: return false;
+      case Got::Prepared: s.closing.push_back(s.answer.statement); break;
+      case Got::Ok: s.succeed(); break;
+      case Got::Error:
+      case Got::Garbage: (void)failure(s, DbError::QueryFailed); break;
+      default: break;
+      }
+      if (s.is_lost) return true;
     }
-    if (s.is_lost) return true;
+  } catch (const std::bad_alloc &) {
+    s.lose("no memory");
   }
   return true;
 }
@@ -276,9 +287,10 @@ Task<std::error_code> tidy(Session &s, bool ends_ours = false) {
     if (const auto e = co_await read_on(s)) co_return e;
   if (s.is_unanswered())
     if (const auto e = co_await skip(s)) co_return e;
-  if (std::exchange(s.owes_rollback, false)) {
+  if (s.owes_rollback) {
     s.in_ours = s.is_doubtful = s.is_undone = s.was_committed = s.owes_begin = false;
-    s.command('\x03', "ROLLBACK");
+    s.command('\x03', "ROLLBACK"); // if that throws, it is still owed
+    s.owes_rollback = false;
     if (const auto e = co_await finish(s, DbError::TransactionFailed)) co_return e;
   }
   if (s.is_doubtful && !s.is_undone) {
@@ -295,7 +307,7 @@ Task<std::error_code> tidy(Session &s, bool ends_ours = false) {
   }
   if (s.is_undone) {
     if (ends_ours) co_return std::error_code{};
-    s.error = "the transaction was undone by an error before";
+    s.say("the transaction was undone by an error before");
     co_return DbError::TransactionFailed;
   }
   if (s.was_committed && !ends_ours) {
@@ -345,6 +357,8 @@ public:
       error_ = DbError::Busy;
       return static_cast<const IRow *>(nullptr);
     }
+    if (qbuem::detail::io_turn_is_over()) return after_the_others(this); // many rows may have come at once
+    ++qbuem::detail::t_immediate_io;
     if (const auto r = pull()) return *r;
     return wait(this);
   }
@@ -353,8 +367,13 @@ public:
   [[nodiscard]] uint64_t last_insert_id() const noexcept override { return 0; }
 
   /// Another thread may use the session next.
-  void let_go() {
-    if (!detach()) lose(DbError::ConnectionLost);
+  void let_go() noexcept {
+    try {
+      if (detach()) return;
+    } catch (const std::bad_alloc &) {
+      s_->lose("no memory"); // some of the answer may be gone
+    }
+    lose(DbError::ConnectionLost);
   }
   /// The session is needed for something else. True if these rows can do without it.
   bool detach() {
@@ -375,8 +394,17 @@ public:
 private:
   [[nodiscard]] bool is_attached() const noexcept { return own_ == nullptr && !is_over_; }
 
-  /// The next row, null at the end, or nothing if more has to come.
+  /// The next row, null at the end, or nothing if more has to come. After an exception there are no more: one would be missing.
   std::optional<const IRow *> pull() {
+    try {
+      return pull_one();
+    } catch (...) {
+      if (is_attached()) s_->lose("no memory");
+      lose(std::make_error_code(std::errc::not_enough_memory));
+      throw;
+    }
+  }
+  std::optional<const IRow *> pull_one() {
     mysql::Answer &a = own_ != nullptr ? *own_ : s_->answer;
     while (true) {
       const Got g = own_ != nullptr ? a.next() : take(*s_);
@@ -414,6 +442,17 @@ private:
     is_over_ = true;
     return nullptr;
   }
+  static Task<const IRow *> after_the_others(Rows *self) {
+    {
+      const SessionPtr s = self->s_;
+      std::optional<Running> running;
+      if (self->own_ == nullptr) running.emplace(*s);
+      co_await qbuem::detail::NextTurn{};
+    }
+    if (self->is_over_) co_return nullptr;
+    if (const auto r = self->pull()) co_return *r;
+    co_return co_await wait(self);
+  }
   static Task<const IRow *> wait(Rows *self) {
     const SessionPtr s = self->s_;
     Running running(*s);
@@ -443,7 +482,7 @@ Task<std::error_code> read_on(Session &s) {
   s.answer.in.pin(); // the row that was returned last
   while (s.open != nullptr && !s.open->detach()) {
     if (s.answer.in.unread().size() > kMostUnread) {
-      s.error = "the rows of the last query have not all been read";
+      s.say("the rows of the last query have not all been read");
       co_return DbError::Busy;
     }
     std::error_code e = co_await more(s, s.answer.in.unread().size());
@@ -521,6 +560,7 @@ bool fits(Session &s, const Prepared &p, size_t given) {
 /// then on a text would be made a number, and most are 0. The statement has to be prepared again.
 void mind_types(Session &s, Prepared &p, std::span<const Value> params) {
   if (s.is_maria) return; // it looks at the types each time
+  s.closing.reserve(s.closing.size() + 1); // nothing after this needs memory, or what is remembered would be wrong
   bool has_changed = false;
   p.were_numbers.resize(params.size());
   for (size_t i = 0; i < params.size(); ++i) {
@@ -604,7 +644,7 @@ Task<Result<Outcome>> receive(SessionPtr s, PreparedPtr p, Want want) {
         s->out = std::move(command.replace(5, 4, id)); // after the head and the kind of the command
         s->at = 0;
         s->parts = parts;
-        s->send();
+        s->send(false, true);
         if (must_send(*s))
           if (const auto e = co_await send_secure(*s)) co_return std::unexpected(s->lost(e));
         break;
@@ -703,7 +743,11 @@ public:
   MyStatement(const MyStatement &) = delete;
   MyStatement &operator=(const MyStatement &) = delete;
   ~MyStatement() override {
-    if (p_.use_count() == 1 && p_->is_ready) s_->closing.push_back(p_->id); // it is not in the cache
+    if (p_.use_count() != 1 || !p_->is_ready) return;
+    try {
+      s_->closing.push_back(p_->id); // it is not in the cache
+    } catch (const std::bad_alloc &) { // the server keeps it until the connection ends
+    }
   }
   Step<Result<std::unique_ptr<IResultSet>>> execute(std::span<const Value> params) override { return rows_of(s_, p_, {}, params); }
   Step<Result<uint64_t>> execute_dml(std::span<const Value> params) override { return count_of(s_, p_, {}, params); }
@@ -728,8 +772,12 @@ public:
     forget();
     if (!has_begun) return;
     // Send it, and leave the few bytes of the answer to whoever is next.
-    s_->command('\x03', "ROLLBACK");
-    s_->is_rolling_back = s_->sent == s_->out.size();
+    try {
+      s_->command('\x03', "ROLLBACK");
+      s_->is_rolling_back = s_->sent == s_->out.size();
+    } catch (const std::bad_alloc &) {
+      s_->owes_rollback = true;
+    }
   }
 
   Step<Result<void>> commit() override { return end(this, true); }
@@ -758,11 +806,13 @@ private:
     self->is_over_ = true;
     self->forget();
     if (undone && commits) {
-      s->error = "the transaction was undone by an error before";
+      s->say("the transaction was undone by an error before");
       co_return std::unexpected(make_error_code(DbError::TransactionFailed));
     }
     if (undone || has_none) co_return Result<void>{}; // the server knows of none
+    s->owes_rollback = true; // if there is no memory for the command
     s->command('\x03', commits ? "COMMIT" : "ROLLBACK");
+    s->owes_rollback = false;
     if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
     co_return Result<void>{};
   }
@@ -817,14 +867,15 @@ public:
     if (level > IsolationLevel::Serializable) return R(std::unexpected(make_error_code(DbError::InvalidArgument)));
     // The server hears of it together with the first statement.
     if (!needs_tidying(*s_) && !s_->in_transaction() && s_->level == level) {
+      auto t = std::make_unique<MyTransaction>(s_); // first: whoever does not get it cannot end it
       s_->in_ours = s_->owes_begin = true;
-      return R(std::make_unique<MyTransaction>(s_));
+      return R(std::move(t));
     }
     return [](SessionPtr s, IsolationLevel l) -> Task<R> {
       if (needs_tidying(*s))
         if (const auto e = co_await tidy(*s)) co_return std::unexpected(e);
       if (s->in_transaction()) { // MySQL would commit it
-        s->error = "there is a transaction already";
+        s->say("there is a transaction already");
         co_return std::unexpected(make_error_code(DbError::Busy));
       }
       if (s->level != l) {
@@ -834,8 +885,9 @@ public:
         if (const auto e = co_await finish(*s, DbError::TransactionFailed)) co_return std::unexpected(e);
         s->level = l;
       }
+      auto t = std::make_unique<MyTransaction>(s);
       s->in_ours = s->owes_begin = true;
-      co_return std::make_unique<MyTransaction>(s);
+      co_return std::move(t);
     }(s_, level);
   }
 
@@ -1149,6 +1201,8 @@ Task<Result<SessionPtr>> open(const Settings &settings) {
   if (tls != Tls::Disabled) {
 #ifdef QBUEM_DB_HAS_TLS
     if ((hello.capabilities & mysql::kSsl) != 0) {
+      // Anybody on the way can add something here, and it would be taken for an answer that came through TLS.
+      if (!s->answer.in.unread().empty()) co_return refused("the server has sent something before TLS that does not belong there");
       capabilities |= mysql::kSsl;
       begin();
       if (const auto e = co_await tell(*s, first)) co_return refused(e.message());
@@ -1173,6 +1227,7 @@ Task<Result<SessionPtr>> open(const Settings &settings) {
   first.append(plugin.c_str(), plugin.size() + 1);
   if (const auto e = co_await tell(*s, first)) co_return refused(e.message());
   if (auto r = co_await log_in(*s, settings, plugin, hello.nonce, is_private, is_local); !r) co_return std::unexpected(r.error());
+  s->most_unread = SIZE_MAX;
 
   s->is_maria = hello.version.contains("MariaDB");
   std::string setup = "SET NAMES utf8mb4";

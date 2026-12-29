@@ -10,7 +10,9 @@
 #include <qbuem/net/tcp_stream.hpp>
 
 #include <cerrno>
+#include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -22,6 +24,7 @@ namespace qbuem::db::detail {
 
 inline constexpr size_t kMostKept = size_t{256} * 1024;     ///< Of the memory for a command.
 inline constexpr size_t kMostInATurn = size_t{1024} * 1024; ///< To read, before the others of the thread are asked.
+inline constexpr size_t kMostBeforeLogin = size_t{64} * 1024; ///< In a message: nobody knows yet who that is.
 inline constexpr int kSendFlags = MSG_DONTWAIT
 #ifdef MSG_NOSIGNAL
                                   | MSG_NOSIGNAL
@@ -47,6 +50,7 @@ struct Link {
   uint64_t write_ticket = 0;
   std::string out;
   size_t sent = 0;
+  size_t most_unread = kMostBeforeLogin; ///< An answer that is longer ends the connection.
   std::error_code broken;  ///< Of the socket.
   bool is_empty = false;   ///< The socket was, after the last read, and the reactor has watched it since.
   bool is_running = false; ///< A coroutine waits for an answer.
@@ -61,18 +65,42 @@ struct Link {
   }
 
   /// Give up. Whoever holds the other end notices, and nothing that arrives late is mixed up.
-  void lose(std::string_view why) {
-    if (!why.empty()) error = why;
+  void lose(std::string_view why) noexcept {
+    if (!why.empty()) say(why);
     is_lost = true;
     if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
   }
-  std::error_code lost(std::error_code e = {}) {
+  /// The reason of an error. Without memory for it there is none.
+  void say(std::string_view why) noexcept {
+    try {
+      error = why;
+    } catch (const std::bad_alloc &) {
+      error.clear();
+    }
+  }
+  std::error_code lost(std::error_code e = {}) noexcept {
     if (e == std::errc::timed_out) {
       lose("no answer in time");
       return DbError::StatementTimeout;
     }
-    if (!is_lost) lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
+    if (is_lost) return DbError::ConnectionLost;
+    try {
+      lose(e ? e.message() : broken ? broken.message() : std::string("the connection is closed"));
+    } catch (const std::bad_alloc &) {
+      lose({});
+    }
     return DbError::ConnectionLost;
+  }
+
+  /// `flush()` of a new command. If it throws, some of the command may have gone.
+  void begin_to_send() {
+    sent = 0;
+    try {
+      (void)flush();
+    } catch (...) {
+      lose("no memory");
+      throw;
+    }
   }
 
   /// Send what the socket takes. False if it is full. With TLS see `send_secure()`.
@@ -118,7 +146,16 @@ public:
   Need operator()(bool event) {
     const Need more = s_->flush() ? Need::Read : Need::Both;
     size_t taken = 0;
-    while (!s_->answer.in.has_next() || s_->answer.in.unread().size() <= beyond_) {
+    // With a server that is always faster than us nothing here would ever wait, and nobody else would have a turn.
+    if (!event && !is_enough() && Reactor::current() != nullptr) {
+      if (qbuem::detail::io_turn_is_over()) return Need::Turn;
+      ++qbuem::detail::t_immediate_io;
+    }
+    while (!is_enough()) {
+      if (s_->answer.in.unread().size() > s_->most_unread && !s_->answer.in.has_next()) {
+        s_->broken = std::make_error_code(std::errc::message_size);
+        return Need::Nothing;
+      }
       if (taken >= kMostInATurn) return Need::Turn;
       if (!event && s_->is_empty && is_watched()) return more;
       event = false;
@@ -142,6 +179,7 @@ public:
   }
 
 private:
+  [[nodiscard]] bool is_enough() const noexcept { return s_->answer.in.has_next() && s_->answer.in.unread().size() > beyond_; }
   [[nodiscard]] bool is_watched() const noexcept {
     Reactor *r = Reactor::current();
     return r != nullptr && s_->read_ticket != 0 && r->is_watching(s_->fd, EventType::Read, s_->read_ticket);
@@ -162,17 +200,21 @@ private:
   size_t beyond_;
 };
 
-/// Held while a coroutine uses the session.
+/// Held while a coroutine uses the session. An exception ends that: nobody knows how much of the answer has been read.
 class Running {
 public:
-  explicit Running(Link &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)) {}
+  explicit Running(Link &s) noexcept : s_(s), was_(std::exchange(s.is_running, true)), thrown_(std::uncaught_exceptions()) {}
   Running(const Running &) = delete;
   Running &operator=(const Running &) = delete;
-  ~Running() { s_.is_running = was_; }
+  ~Running() {
+    if (std::uncaught_exceptions() > thrown_) s_.lose("no memory");
+    s_.is_running = was_;
+  }
 
 private:
   Link &s_;
   bool was_;
+  int thrown_;
 };
 
 /// Wait until TLS has sent the command. Nothing can be read before that.

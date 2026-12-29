@@ -7,6 +7,8 @@
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/http/fetch.hpp>
 #include <qbuem/net/tcp_listener.hpp>
+#include <qbuem/db/db_error.hpp>
+#include <qbuem/db/mysql_driver.hpp>
 #include <qbuem/db/tls.hpp>
 
 #include <openssl/pem.h>
@@ -87,7 +89,8 @@ TlsContext trusting() { return *TlsContext::client({.ca_file = ca_file(), .cert_
 /// Serves one connection after the other in a thread of its own.
 struct Server {
   using Serve = std::function<void(SSL *, int fd)>;
-  int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  bool is_six;
+  int listener = ::socket(is_six ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   uint16_t port = 0;
   std::atomic<SSL_CTX *> ctx = SSL_CTX_new(TLS_server_method());
   std::atomic<int> handshakes{0};
@@ -95,20 +98,18 @@ struct Server {
   std::atomic<bool> stopping{false};
   std::thread thread;
 
-  explicit Server(Serve serve, const char *names = "DNS:localhost,IP:127.0.0.1", long valid_for = 3600, int version = 0) {
+  explicit Server(Serve serve, const char *names = "DNS:localhost,IP:127.0.0.1", long valid_for = 3600, int version = 0, bool six = false) : is_six(six) {
     const Certificate cert(names, &ca(), valid_for);
     SSL_CTX_use_certificate(ctx, cert.x509);
     SSL_CTX_use_PrivateKey(ctx, cert.key);
     if (version != 0) SSL_CTX_set_max_proto_version(ctx, version), SSL_CTX_set_min_proto_version(ctx, version);
     ::signal(SIGPIPE, SIG_IGN); // for the server, which uses OpenSSL as it is
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t n = sizeof(a);
+    sockaddr_storage a{};
+    socklen_t n = here(a);
     EXPECT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&a), n), 0);
     EXPECT_EQ(::listen(listener, 16), 0);
     ::getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
-    port = ntohs(a.sin_port);
+    port = SocketAddr::from_sockaddr(a).port();
     thread = std::thread([this, serve = std::move(serve)] {
       while (true) {
         const int fd = ::accept(listener, nullptr, nullptr);
@@ -135,16 +136,21 @@ struct Server {
   ~Server() {
     stopping = true;
     if (const int fd = current; fd >= 0) ::shutdown(fd, SHUT_RDWR);
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0); // wakes accept()
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(port);
-    (void)::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a));
+    const int fd = ::socket(is_six ? AF_INET6 : AF_INET, SOCK_STREAM, 0); // wakes accept()
+    sockaddr_storage a{};
+    const socklen_t n = here(a);
+    (void)::connect(fd, reinterpret_cast<sockaddr *>(&a), n);
     thread.join();
     ::close(fd);
     ::close(listener);
     SSL_CTX_free(ctx);
+  }
+
+private:
+  socklen_t here(sockaddr_storage &a) const {
+    socklen_t n = 0;
+    (void)(is_six ? SocketAddr::from_ipv6("::1", port) : SocketAddr::from_ipv4("127.0.0.1", port))->to_sockaddr(a, n);
+    return n;
   }
 };
 
@@ -264,6 +270,30 @@ TEST_P(Tls, OnlyTheRightServer) {
   EXPECT_NE(connect(expired, "localhost", trusting()).find("expired"), std::string::npos) << connect(expired, "localhost", trusting());
   EXPECT_FALSE(TlsContext::client({.ca_file = "/nowhere", .cert_file = {}, .key_file = {}}));
   EXPECT_FALSE(TlsContext::client({.ca_file = {}, .cert_file = "/nowhere", .key_file = "/nowhere"}));
+}
+
+TEST_P(Tls, OverIpv6) {
+  if (!TcpListener::bind(*SocketAddr::from_ipv6("::1", 0))) GTEST_SKIP() << "no IPv6 here";
+  const auto connect = [this](const Server &s, const std::string &host, const std::string &name) {
+    std::string result;
+    run([](uint16_t port, std::string h, std::string n, std::string &out) -> Task<void> {
+      auto tcp = co_await connect_tcp(h, port);
+      if (!tcp) co_return void(out = tcp.error().message());
+      auto t = TlsTransport::over(trusting(), std::move(*tcp), n);
+      if (!t) co_return void(out = t.error().message());
+      const auto done = co_await (*t)->handshake();
+      out = done ? "connected" : done.error().message();
+    }(s.port, host, name, result));
+    return result;
+  };
+  Server good(echo, "IP:::1,IP:fe80::1", 3600, 0, true);
+  EXPECT_EQ(connect(good, "::1", "::1"), "connected");
+  EXPECT_EQ(connect(good, "0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:1"), "connected") << "the same address";
+  EXPECT_EQ(connect(good, "::1", "fe80::1%1"), "connected") << "no certificate knows the zone";
+  EXPECT_NE(connect(good, "::1", "::2").find("mismatch"), std::string::npos);
+  EXPECT_NE(connect(good, "::1", "localhost").find("mismatch"), std::string::npos);
+  Server names(echo, "DNS:localhost,DNS:::1", 3600, 0, true);
+  EXPECT_NE(connect(names, "::1", "::1").find("mismatch"), std::string::npos) << "a name is no address";
 }
 
 TEST_P(Tls, TheEndAndWhatOnlyLooksLikeIt) {
@@ -511,6 +541,61 @@ TEST_P(Tls, GoesFromReactorToReactor) {
   ::close(pair[1]);
   tls.reset();
   Reactor::set_current(reactor.get());
+}
+
+/// Somebody on the way cannot read what goes through TLS, but can send something before it begins.
+TEST_P(Tls, MySqlBelievesNothingFromBefore) {
+  using namespace std::string_literals;
+  const auto packet = [](uint8_t number, const std::string &payload) {
+    const auto n = static_cast<char>(payload.size());
+    return std::string{n, 0, 0, static_cast<char>(number)} + payload;
+  };
+  const std::string greeting = packet(0, "\x0a" "8.0\0\1\0\0\0" "12345678\0" "\xff\xff\x2d\2\0\xff\1\x15"s + std::string(10, '\0') + "123456789012\0caching_sha2_password\0"s);
+  const std::string welcome = packet(3, "\0\0\0\2\0\0\0"s);
+  for (const bool is_attacked : {false, true}) {
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof(a);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&a), n), 0);
+    ASSERT_EQ(::listen(listener, 1), 0);
+    ::getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
+    std::atomic<bool> has_login{false};
+    std::thread server([&] {
+      const int fd = ::accept(listener, nullptr, nullptr);
+      const std::string first = is_attacked ? greeting + welcome : greeting;
+      (void)!::write(fd, first.data(), first.size());
+      std::array<char, 36> request{}; // for TLS
+      (void)!::recv(fd, request.data(), request.size(), MSG_WAITALL);
+      SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+      const Certificate cert("IP:127.0.0.1", &ca(), 3600);
+      SSL_CTX_use_certificate(ctx, cert.x509);
+      SSL_CTX_use_PrivateKey(ctx, cert.key);
+      SSL *ssl = SSL_new(ctx);
+      SSL_set_fd(ssl, fd);
+      std::array<char, 512> b{};
+      if (SSL_accept(ssl) == 1 && SSL_read(ssl, b.data(), b.size()) > 0) {
+        has_login = true;
+        const std::string no = packet(3, "\xff\x15\x04#28000Access denied"s);
+        (void)SSL_write(ssl, no.data(), static_cast<int>(no.size()));
+        (void)SSL_read(ssl, b.data(), b.size());
+      }
+      ERR_clear_error();
+      SSL_free(ssl);
+      SSL_CTX_free(ctx);
+      ::close(fd);
+    });
+    run([&]() -> Task<void> {
+      const std::string dsn = "mysql://u:p@127.0.0.1:" + std::to_string(ntohs(a.sin_port)) + "/?tls=verify&ca=" + ca_file();
+      auto pool = co_await make_mysql_driver()->pool(dsn, {.min_size = 1, .max_size = 1, .connect_timeout_ms = 3000});
+      EXPECT_FALSE(pool);
+      if (!pool) { EXPECT_EQ(pool.error(), is_attacked ? DbError::ConnectionFailed : DbError::AuthenticationFailed) << last_connect_error(); }
+    }());
+    server.join();
+    ::close(listener);
+    EXPECT_EQ(has_login, !is_attacked);
+  }
 }
 
 TEST(TlsThreads, ShareAContext) {

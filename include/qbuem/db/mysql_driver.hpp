@@ -20,7 +20,7 @@
  * | Parameter              | Value                                                                       |
  * |------------------------|-----------------------------------------------------------------------------|
  * | `socket`               | Path of a Unix socket, in place of host and port.                           |
- * | `tls`                  | `disabled`, `preferred`: if the server can; `required`: encrypted, but it may be anyone; `verify`: with the certificate checked. Default: `preferred`, and `disabled` on this machine. |
+ * | `tls`                  | `disabled`, `preferred`: if the server can; `required`: encrypted, but it may be anyone, who is then given the password; `verify`: with the certificate checked. Default: `preferred`, and `disabled` on this machine. |
  * | `ca`                   | File with the CA for `verify`, in place of those of the system.              |
  * | `public_key_retrieval` | `true`: without TLS, encrypt the password with a key that the server sends. Whoever is in between can read it then, so only this machine is trusted without being asked. |
  * | `statement_cache`      | How many prepared statements a connection keeps. Default 128, 0: none.       |

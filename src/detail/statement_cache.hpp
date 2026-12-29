@@ -33,7 +33,12 @@ public:
     p->sql = sql;
     if (order_.size() >= most_) evict(on_evicted);
     order_.push_front(p);
-    by_text_.emplace(p->sql, order_.begin());
+    try {
+      by_text_.emplace(p->sql, order_.begin());
+    } catch (...) {
+      order_.pop_front();
+      throw;
+    }
     return p;
   }
 

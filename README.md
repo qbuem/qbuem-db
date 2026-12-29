@@ -59,7 +59,7 @@ target_link_libraries(app PRIVATE qbuem-db::postgresql_driver qbuem-db::orm)
 ```
 
 or, once it is installed, `find_package(qbuem-db 3 REQUIRED COMPONENTS postgresql_driver orm)`.
-qbuem-stack 4 is taken from the project if it has it, then from the system, and is fetched otherwise.
+qbuem-stack 4.2 or later is taken from the project if it has it, then from the system, and is fetched otherwise.
 Linux and macOS; GCC 13, Clang 18, Apple clang, or newer. `-DQBUEM_DB_MYSQL=OFF` and the like leave out what
 you do not need.
 
@@ -247,7 +247,8 @@ The round trip that is saved for a transaction does not show here, where it cost
 
 What may take long goes to another thread, and the way there costs time. In return the reactor
 does not stand still when SQLite moves its log into the file, which is what the last row shows.
-On macOS that row is worse than with SQLite itself: 3.1 ms against 1.6 ms.
+On macOS whoever wants to write waits for that, about a millisecond, in line and not on the reactor:
+writing to a file for which `fsync()` is called can take seconds there.
 
 **ORM**, with SQLite in memory, so that nothing else takes time, µs
 

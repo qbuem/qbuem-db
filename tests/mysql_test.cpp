@@ -184,7 +184,8 @@ TEST_P(MySql, EveryParameterArrivesAsItIs) {
       for (const double d : {0.1, 1e300, 5e-324, -1.7976931348623157e308, 3.0}) {
         const Value p[] = {d};
         auto r = co_await c.query("SELECT ?", p);
-        const IRow *row = r ? co_await (*r)->next() : nullptr;
+        const IRow *row = nullptr;
+        if (r) row = co_await (*r)->next();
         EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<double>() == d) << d;
       }
       // What cannot be right is not sent.
@@ -311,7 +312,8 @@ TEST_P(MySql, ManyRowsAndLargeOnes) {
       const Value p[] = {std::string_view(large).substr(0, size)};
       auto s = co_await c.query("SELECT ?, 7", p);
       EXPECT_TRUE(s) << size << ": " << c.error_message();
-      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (s) row = co_await (*s)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == p[0].get<std::string_view>()) << size;
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{1}).get<int64_t>() == 7) << size;
     }
@@ -742,7 +744,8 @@ TEST_P(MySql, WithTls) {
       const Value p[] = {large};
       auto s = co_await c.query("SELECT ?", p);
       EXPECT_TRUE(s) << c.error_message();
-      const IRow *row = s ? co_await (*s)->next() : nullptr;
+      const IRow *row = nullptr;
+      if (s) row = co_await (*s)->next();
       EXPECT_TRUE(row != nullptr && row->get(uint16_t{0}).get<std::string_view>() == large);
       s->reset();
       co_await allow_series(c, is_maria);
@@ -940,6 +943,28 @@ TEST(MySqlLiar, NothingWorseThanAnError) {
       EXPECT_EQ(e, c.expected) << c.why << ": " << e.message() << ": " << last_connect_error();
     });
   }
+}
+
+// Nobody knows who that is before the login: it may not cost much memory.
+TEST(MySqlLiar, NeverComesToAnEnd) {
+  for (const std::string &first : {std::string("\xff\xff\xff\0\x0a", 5), My::greeting() + std::string("\xff\xff\xff\2\xfe", 5)}) {
+    Liar liar({first}, false, std::string(65536, 'x'));
+    Loop loop;
+    loop.run([&]() -> Task<void> {
+      auto pool = co_await make_mysql_driver()->pool("mysql://u:p@127.0.0.1:" + std::to_string(liar.port) + "/d", {.min_size = 1, .max_size = 1, .connect_timeout_ms = 3000});
+      EXPECT_FALSE(pool);
+      EXPECT_TRUE(last_connect_error().contains("closed")) << last_connect_error();
+    });
+  }
+}
+
+TEST_P(MySql, OthersHaveTheirTurnWhileRowsAreRead) {
+  with([](IConnection &c) -> Task<void> {
+    std::string sql = "WITH d AS (SELECT 0 AS x";
+    for (int i = 1; i < 10; ++i) sql += " UNION ALL SELECT " + std::to_string(i);
+    sql += ") SELECT a.x, 'some text' FROM d a, d b, d c, d e, d f, (SELECT x FROM d WHERE x < 5) g";
+    EXPECT_GT(co_await turns_of_others(c, sql, 500'000), 20);
+  });
 }
 
 } // namespace

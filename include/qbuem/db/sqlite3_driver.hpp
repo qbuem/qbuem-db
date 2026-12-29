@@ -45,6 +45,12 @@
  *
  * `:memory:` is one database for each pool, and the pool has one connection.
  *
+ * ## Closing the file
+ * Other threads do it, some time after the pool has been destroyed. Before the file is moved, deleted or
+ * replaced, for example by a backup, give all connections back and wait for `co_await pool->drain()`: then it
+ * is closed, and its log is in it. SQLite deletes the log by its name when it closes the file, so without that it
+ * could be the log of the new file. A connection that is in use is not waited for; call `drain()` again after it.
+ *
  * ## Statements
  * Placeholders are `?`, `?1`, or `$1`, `$2`... as with PostgreSQL. All are prepared and kept. A
  * text with more than one statement is refused.

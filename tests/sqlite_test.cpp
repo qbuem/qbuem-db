@@ -112,6 +112,14 @@ INSTANTIATE_TEST_SUITE_P(Where, Sqlite,
                            return s;
                          });
 
+TEST_P(Sqlite, OthersHaveTheirTurnWhileRowsAreRead) {
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dsn());
+    auto c = co_await pool->acquire();
+    EXPECT_GT(co_await turns_of_others(**c, "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM t WHERE i < 200000) SELECT i, 'some text' FROM t", 200'000), 10);
+  });
+}
+
 TEST_P(Sqlite, Values) {
   loop.run([&]() -> Task<void> {
     auto pool = co_await open(dsn());
@@ -630,6 +638,138 @@ TEST(SqliteFile, TheLogDoesNotGrowForever) {
   });
   // Then everything is in the file.
   EXPECT_EQ(outside(dir.file(), "SELECT count(*) FROM t"), 500);
+}
+
+/// No room in the middle of a transaction: nothing of it may stay, also not what is written after the error by somebody who
+/// has not looked at it. And with room again all goes on.
+TEST(SqliteFile, NoRoomInATransaction) {
+  const Dir dir;
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 1});
+    auto conn = co_await pool->acquire();
+    IConnection &c = **conn;
+    EXPECT_EQ(co_await code(c, "CREATE TABLE t(a INT, b)"), std::error_code{});
+    EXPECT_EQ(co_await code(c, "INSERT INTO t VALUES (0, 'first')"), std::error_code{});
+    (void)co_await all(c, "PRAGMA max_page_count = 50");
+    for (int round = 0; round < 20; ++round) {
+      auto t = co_await c.begin();
+      if (!t) co_return void(ADD_FAILURE() << t.error().message());
+      std::error_code e;
+      for (int i = 0; i < 100 && !e; ++i)
+        if (auto r = co_await (*t)->execute("INSERT INTO t VALUES (1, randomblob(4000))"); !r) e = r.error();
+      EXPECT_TRUE(e) << "it has no room for that";
+      (void)co_await (*t)->execute("INSERT INTO t VALUES (2, 'small')"); // may have room, or the transaction is over
+      if (round % 2 == 0) (void)co_await (*t)->rollback();
+      else t->reset(); // forgotten
+      EXPECT_EQ(co_await all(c, "SELECT count(*) FROM t"), "i1") << round;
+    }
+    (void)co_await all(c, "PRAGMA max_page_count = 100000");
+    EXPECT_EQ(co_await code(c, "INSERT INTO t VALUES (3, randomblob(400000))"), std::error_code{});
+    EXPECT_EQ(co_await all(c, "SELECT count(*) FROM t"), "i2");
+    EXPECT_EQ(co_await all(c, "PRAGMA integrity_check"), "'ok'");
+  });
+}
+
+/// A server with much to do: there is always somebody who reads, though nobody for long. The log can begin again only while
+/// nobody reads from it.
+TEST(SqliteFile, TheLogDoesNotGrowForeverWhileOthersRead) {
+  const Dir dir;
+  Loop loop{3};
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 8});
+    {
+      auto conn = co_await pool->acquire();
+      EXPECT_EQ(co_await code(**conn, "CREATE TABLE t(a INTEGER PRIMARY KEY, b)"), std::error_code{});
+      EXPECT_EQ(co_await code(**conn, "INSERT INTO t WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i + 1 FROM n WHERE i < 499) SELECT i, randomblob(3000) FROM n"), std::error_code{});
+    }
+    std::atomic<bool> over{false};
+    std::atomic<int> reads{0};
+    std::vector<Task<void>> readers;
+    for (int i = 0; i < 4; ++i) {
+      readers.push_back([](IConnectionPool &p, std::atomic<bool> &stop, std::atomic<int> &n) -> Task<void> {
+        auto c = co_await p.acquire();
+        while (!stop) {
+          (void)co_await all(**c, "SELECT sum(length(b)) FROM t, (SELECT 1 UNION SELECT 2 UNION SELECT 3)");
+          ++n;
+          co_await sleep(0);
+        }
+      }(*pool, over, reads));
+      readers.back().start();
+    }
+    uint64_t largest = 0;
+    {
+      auto conn = co_await pool->acquire();
+      const std::string b(3000, 'b');
+      for (int i = 0; i < 40000; ++i) {
+        if (const auto e = co_await code(**conn, "INSERT OR REPLACE INTO t VALUES (?, ?)", {i % 500, b})) ADD_FAILURE() << e.message();
+        if (i % 1000 == 0) largest = std::max<uint64_t>(largest, std::filesystem::file_size(dir.file("a.db-wal")));
+      }
+    }
+    over = true;
+    for (auto &t : readers) co_await t;
+    std::printf("  %d reads, the log had %llu KB at most\n", reads.load(), static_cast<unsigned long long>(largest / 1024));
+    EXPECT_LT(largest, 3 * 8000 * 4200U); // written: some 40000 pages, and it may take some tries
+  }, 120s);
+}
+
+/// Whoever puts another file in its place, such as a backup, has to know when nobody uses the old one any more: SQLite
+/// deletes the log by its name when it closes the last connection, and that would be the log of the new file.
+TEST(SqliteFile, IsClosedWhenThePoolIsDrained) {
+  const Dir dir;
+  Loop loop{2};
+  loop.run([&]() -> Task<void> {
+    for (int i = 0; i < 100; ++i) {
+      auto pool = co_await open(dir.dsn(), {.min_size = 4});
+      if (!pool) co_return void(ADD_FAILURE() << "not opened");
+      {
+        auto c = co_await pool->acquire();
+        if (!c) co_return void(ADD_FAILURE() << "not opened");
+        EXPECT_FALSE(co_await code(**c, "CREATE TABLE t(a INT)")) << i;
+        EXPECT_FALSE(co_await code(**c, "INSERT INTO t VALUES (?)", {int64_t{i}})) << i;
+        if (i % 10 == 0) { // enough for the connection that copies the log
+          EXPECT_FALSE(co_await code(**c, "INSERT INTO t WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT randomblob(4000) FROM n"));
+        }
+        co_await pool->drain(); // does not wait for the one that is in use
+        EXPECT_FALSE(co_await code(**c, "SELECT * FROM t"));
+      }
+      co_await pool->drain();
+      EXPECT_FALSE(std::filesystem::exists(dir.file() + "-wal")) << i;
+      EXPECT_FALSE(std::filesystem::exists(dir.file() + "-shm")) << i;
+      EXPECT_FALSE(co_await pool->acquire());
+      std::filesystem::remove(dir.file());
+    }
+    auto memory = co_await open("sqlite://:memory:");
+    if (!memory) co_return void(ADD_FAILURE() << "not opened");
+    co_await memory->drain();
+  }, 120s);
+}
+
+/// macOS: whoever writes to the log while another thread calls fsync() for it can stand still for seconds. So nobody does, and
+/// then the log begins again each time that it has been copied. That it stays short tells more surely than a clock.
+TEST(SqliteFile, NobodyWritesWhileTheLogIsCopied) {
+  const Dir dir;
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto pool = co_await open(dir.dsn(), {.max_size = 8});
+    EXPECT_EQ(co_await code(**co_await pool->acquire(), "CREATE TABLE t(n INT)"), std::error_code{});
+    EXPECT_EQ(co_await code(**co_await pool->acquire(), "INSERT INTO t VALUES (0)"), std::error_code{});
+    std::vector<Task<void>> all_of_them;
+    for (int i = 0; i < 8; ++i) {
+      all_of_them.push_back([](IConnectionPool &p) -> Task<void> {
+        for (int k = 0; k < 1500; ++k) {
+          auto c = co_await p.acquire();
+          if (const auto e = co_await code(**c, "UPDATE t SET n = n + 1")) ADD_FAILURE() << e.message();
+        }
+      }(*pool));
+      all_of_them.back().start();
+    }
+    for (auto &t : all_of_them) co_await t;
+    EXPECT_EQ(co_await all(**co_await pool->acquire(), "SELECT n FROM t"), "i12000");
+#ifdef __APPLE__
+    EXPECT_LT(std::filesystem::file_size(dir.file("a.db-wal")), 1100 * 4200U);
+#endif
+  });
 }
 
 TEST(SqliteFile, Dsn) {
